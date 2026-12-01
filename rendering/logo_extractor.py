@@ -2097,145 +2097,35 @@ def run_batch(
     with open(out_path, "w", encoding="utf-8") as file:
         json.dump(output_schema, file, indent=4, ensure_ascii=False)
 
-    # --------------------------------------------------------
-    # 8. Summary
-    # --------------------------------------------------------
+    log(f"\n{'SLOT':<22}{'NAME':<22}{'WEBSITE':<30}{'LOGO'}")
+    for r in report:
+        log(f"{r['slot']:<22}{r['name'][:20]:<22}{(r['website'] or '-')[:28]:<30}{'OK ' if r['logo_file'] else 'MISSING '}{r['note']}")
+    missing = sum(1 for r in report if not r["logo_file"])
+    log(f"\n{len(report) - missing}/{len(report)} logos fetched -> {logo_dir}/   schema with logos -> {out_path}")
+    return report
 
-    log("\n" + "=" * 55)
-
-    log("LOGO EXTRACTION COMPLETED")
-
-    log("=" * 55)
-
-    company_logo = company_output.get("company_logo") or {}
-
-    log(
-        "Company logo: "
-        + ("Found" if company_logo.get("logo_path") else "Not found")
-    )
-
-    for row in ROWS:
-
-        items = company_output.get(row, [])
-
-        sites = sum(1 for item in items if item.get("website"))
-
-        logos = sum(1 for item in items if item.get("logo_path"))
-
-        log(
-            f"{ROW_LABELS[row]}: {sites}/{len(items)} websites, "
-            f"{logos}/{len(items)} logos"
-        )
-
-    if unresolved:
-
-        log(
-            "\nWebsite not found for: " + ", ".join(unresolved)
-        )
-
-        log(
-            "  -> add them to company_domains.json, e.g. "
-            '{"Name": "https://www.example.com"}'
-        )
-
-    if missing_logo:
-
-        log("\nLogo missing for: " + ", ".join(missing_logo))
-
-    log(f"\nLogo folder: {logo_dir}")
-
-    log(f"Output JSON: {out_path}")
-
-    log("=" * 55)
-
-
-# ============================================================
-# PROJECT PATH CONFIGURATION
-# ============================================================
-
-BASE_DIR = Path(__file__).resolve().parent.parent
-
-INPUT_JSON = BASE_DIR / "output" / "final one pager.json"
-
-OUTPUT_JSON = BASE_DIR / "output" / "final one pager_with_logos.json"
-
-LOGO_DIR = BASE_DIR / "logo_assets"
-
-DOMAINS_FILE = BASE_DIR / "company_domains.json"
-
-
-# ============================================================
-# MAIN FUNCTION
-# ============================================================
-
-def parse_args() -> argparse.Namespace:
-
-    parser = argparse.ArgumentParser(
-        description="Extract official websites and logos for the "
-                    "company, GTM partners, customers and competitors."
-    )
-
-    parser.add_argument("--input", default=str(INPUT_JSON))
-    parser.add_argument("--output", default=str(OUTPUT_JSON))
-    parser.add_argument("--logo-dir", default=str(LOGO_DIR))
-    parser.add_argument("--domains", default=str(DOMAINS_FILE))
-    parser.add_argument("--company-website", default=None)
-    parser.add_argument("--max-per-row", type=int, default=4)
-    parser.add_argument(
-        "--refresh", action="store_true",
-        help="Ignore cached websites and logos."
-    )
-    parser.add_argument(
-        "--no-search", action="store_true",
-        help="Disable web-search website discovery."
-    )
-    parser.add_argument(
-        "--no-guess", action="store_true",
-        help="Disable validated domain guessing."
-    )
-
-    return parser.parse_args()
-
-
-def main():
-
-    args = parse_args()
-
-    input_json = Path(args.input)
-
-    output_json = Path(args.output)
-
-    logo_dir = Path(args.logo_dir)
-
-    print("\n========================================")
-    print("       ONE-PAGER LOGO EXTRACTOR")
-    print("========================================\n")
-
-    if not input_json.exists():
-        raise FileNotFoundError(f"Input JSON not found: {input_json}")
-
-    logo_dir.mkdir(parents=True, exist_ok=True)
-
-    run_batch(
-        schema_path=input_json,
-        out_path=output_json,
-        logo_dir=logo_dir,
-        company_website=args.company_website,
-        domains_file=Path(args.domains),
-        max_per_row=args.max_per_row,
-        refresh=args.refresh,
-        use_search=not args.no_search,
-        use_guess=not args.no_guess,
-    )
-
-    print(f"\nInput JSON : {input_json}")
-    print(f"Output JSON: {output_json}")
-    print(f"Logo folder: {logo_dir}")
-
-
-# ============================================================
-# ENTRY POINT
-# ============================================================
 
 if __name__ == "__main__":
-    main()
+    import argparse
+
+    ap = argparse.ArgumentParser(description="Fetch logos from the official company websites")
+    ap.add_argument("--schema", help="final schema json -> batch mode (all 13 logo places)")
+    ap.add_argument("--out", help="batch mode: schema json to write (default <schema>_with_logos.json)")
+    ap.add_argument("--logo-dir", default="logos")
+    ap.add_argument("--company-website", help="official website of the profiled company if it is not in the schema")
+    ap.add_argument("--domains", default="company_domains.json", help='optional {"Company name": "https://official-site"} overrides')
+    ap.add_argument("--max-per-row", type=int, default=4, help="logo slots per row in the template")
+    ap.add_argument("--refresh", action="store_true", help="ignore cached logos and fetch again")
+    ap.add_argument("--debug", action="store_true", help="print every candidate image and why it was taken or rejected")
+    ap.add_argument("--browser", action="store_true", help="read the page after JavaScript ran (needs crawl4ai) for sites that build the header in the browser")
+    ap.add_argument("--name", default="")
+    ap.add_argument("--website", default="")
+    ap.add_argument("--logo-url", default="")
+    ap.add_argument("--out-dir", default=".logo_cache")
+    a = ap.parse_args()
+    if a.schema:
+        out = a.out or str(Path(a.schema).with_name(Path(a.schema).stem + "_with_logos.json"))
+        rep = run_batch(a.schema, out, a.logo_dir, a.company_website, a.domains, a.max_per_row, a.refresh, browser=a.browser, debug=a.debug)
+        sys.exit(0 if all(r["logo_file"] for r in rep) else 1)
+    show = print if a.debug else (lambda m: print(m) if not m.startswith("  ") else None)
+    print(get_logo({"name": a.name, "website": a.website, "logo_url": a.logo_url}, a.out_dir, log=show, browser=a.browser))
