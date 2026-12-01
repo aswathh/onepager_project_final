@@ -1,0 +1,39 @@
+{
+  "company_name": "Zenith Labs",
+  "website": "https://zenithlabs.example",
+  "company_logo": {"name": "Zenith Labs", "logo_path": "logos/zenith.png"},
+  "hq": "Chennai, Tamil Nadu",
+  "employees": "25",
+  "funding": "250K USD",
+  "revenue": "$3.1M",
+  "company_description": "Zenith Labs, founded in 2021, builds route-planning software for regional logistics companies. Its small machine-learning models run on commodity servers and update plans as traffic and orders change.",
+  "product_name": "ZenithCore",
+  "product_description": "ZenithCore is a dispatch platform that plans delivery routes for fleets and re-plans them as traffic and orders change. It combines demand forecasting with a route optimiser and exposes both through a REST API.",
+  "vertical_market": ["Logistics", "Retail", "Supply Chain Analytics"],
+  "route_to_market": "Direct SaaS-led",
+  "inference_hardware": "Intel Xeon CPU",
+  "training_hardware": "NVIDIA L4",
+  "deployment_type": "Cloud",
+  "models": ["TinyBERT", "ResNet-50", "GraphSAGE"],
+  "ai_framework": "PyTorch",
+  "serving_framework": ["PyTorch", "ONNX Runtime"],
+  "additional_ai_stack": ["Redis", "FastAPI", "Kafka for ingestion", "Python 3.12"],
+  "gtm_partners": [
+    {"name": "Microsoft", "website": "microsoft.com", "logo_path": "logos/microsoft.png"},
+    {"name": "SAP", "website": "sap.com", "logo_path": "logos/sap.png"},
+    {"name": "Notion", "website": "notion.so", "logo_path": "logos/notion.png"},
+    {"name": "Partner D", "logo_path": "logos/zenithcore.png"}
+  ],
+  "key_customers": [
+    {"name": "Coursera", "website": "coursera.org", "logo_path": "logos/coursera.png"},
+    {"name": "upGrad", "website": "upgrad.com", "logo_path": "logos/upgrad.png"},
+    {"name": "Customer C (no logo found)", "logo_path": "logos/does_not_exist.png"},
+    {"name": "Customer D", "logo_path": "logos/vw.png"}
+  ],
+  "main_competitors": [
+    {"name": "Wysa", "website": "wysa.com", "logo_path": "logos/wysa.png"},
+    {"name": "Smart Eye", "website": "smarteye.se", "logo_path": "logos/smarteye.png"},
+    {"name": "Competitor C", "logo_path": "logos/panda.png"},
+    {"name": "Competitor D", "logo_path": "logos/vw.png"}
+  ]
+}

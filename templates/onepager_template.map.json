@@ -1,0 +1,39 @@
+{
+  "labels": {
+    "HQ": "company.headquarters",
+    "{{hq}}": "company.headquarters",
+    "Employees": "company.employee_count",
+    "{{employees}}": "company.employee_count",
+    "Funding": "company.funding",
+    "{{funding}}": "company.funding",
+    "Revenue": "company.revenue",
+    "{{revenue}}": "company.revenue",
+    "Vertical Market": "product.vertical_market",
+    "{{vertical_market}}": "product.vertical_market",
+    "Route to Market": "product.route_to_market",
+    "{{route_to_market}}": "product.route_to_market",
+    "Current Inference Hardware": "product.inference_hardware",
+    "{{inference_hardware}}": "product.inference_hardware",
+    "Deployment Type": "product.deployment_type",
+    "{{deployment_type}}": "product.deployment_type",
+    "Current Training Hardware": "product.training_hardware",
+    "{{training_hardware}}": "product.training_hardware",
+    "Model/s:": "product.models",
+    "{{models}}": "product.models",
+    "Current AI Framework": "product.ai_framework",
+    "{{ai_framework}}": "product.ai_framework",
+    "Additional AI Software Stack": "product.additional_ai_software_stack",
+    "{{additional_ai_stack}}": "product.additional_ai_software_stack",
+    "Current Serving Framework": "product.serving_framework",
+    "{{serving_framework}}": "product.serving_framework"
+  },
+  "logo_rows": {
+    "GTM Partners": "company.gtm_partners",
+    "Key Customers": "company.key_customers",
+    "Main Competitors": "company.competitors"
+  },
+  "shapes": {
+    "TextBox 2": "company.company_name",
+    "Rectangle 8": "product.product_name"
+  }
+}
