@@ -41,7 +41,7 @@ try:
 except ImportError:  # pragma: no cover
     BeautifulSoup = None
 
-LOGO_ALGO = "v2"   # bump to ignore logos cached by an older version of this script
+LOGO_ALGO = "v3"   # bump to ignore logos cached by an older version of this script
 BROWSER_HEADERS = {
     "User-Agent": "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/124.0 Safari/537.36",
     "Accept": "text/html,application/xhtml+xml,image/avif,image/webp,image/svg+xml,image/*,*/*;q=0.8",
@@ -76,9 +76,10 @@ def http_get(url: str, timeout: int = 15) -> bytes:
     if requests is None:
         raise RuntimeError("pip install requests")
     last = None
+    origin = "{0.scheme}://{0.netloc}/".format(urlparse(url))
     for attempt in range(2):
         try:
-            r = requests.get(url, headers=BROWSER_HEADERS, timeout=timeout, allow_redirects=True)
+            r = requests.get(url, headers={**BROWSER_HEADERS, "Referer": origin}, timeout=timeout, allow_redirects=True)
             r.raise_for_status()
             if len(r.content) > MAX_BYTES:
                 raise ValueError("file too large")
@@ -119,6 +120,23 @@ def rendered_html(url: str) -> str:
             return result.html or ""
 
     return asyncio.run(run())
+
+
+def browser_bytes(url: str) -> bytes:
+    """Download a file the way a real Chromium does (for CDNs that answer 403 to plain requests). Needs playwright
+    (installed with crawl4ai; run `uv run crawl4ai-setup` once). NOTE: not tested in the sandbox."""
+    from playwright.sync_api import sync_playwright
+
+    with sync_playwright() as pw:
+        browser = pw.chromium.launch()
+        try:
+            page = browser.new_context(user_agent=BROWSER_HEADERS["User-Agent"]).new_page()
+            resp = page.goto(url, wait_until="load", timeout=20000)
+            if resp is None or not resp.ok:
+                raise IOError(f"browser got {resp.status if resp else 'no response'} for {url}")
+            return resp.body()
+        finally:
+            browser.close()
 
 
 # ------------------------------------------------------------------ images
@@ -317,7 +335,7 @@ def find_candidates(website: str, name: str, fetch: Fetcher, browser: bool = Fal
     except Exception as e:
         log(f"  homepage not readable: {e}")
     cands = _from_html(html, base, host, name_n) if html and BeautifulSoup else []
-    if browser and not any(c["score"] >= 60 for c in cands):
+    if browser and not any(c["score"] >= 60 for c in cands):  # blocked (403) or JavaScript-built page: use a real browser
         try:
             cands = _from_html(rendered_html(base), base, host, name_n) or cands
             log("  used the browser-rendered page")
@@ -392,7 +410,7 @@ def wikidata_logo_bytes(name: str, fetch: Fetcher) -> Optional[bytes]:
 
 # ------------------------------------------------------------------ public API
 def get_logo(entry: dict | str, cache_dir: str | Path = ".logo_cache", base_dir: str | Path = ".",
-             fetch: Fetcher = http_get, log: Callable[[str], None] = lambda m: None, browser: bool = False) -> Optional[Path]:
+             fetch: Fetcher = http_get, log: Callable[[str], None] = lambda m: None, browser: bool = True) -> Optional[Path]:
     """Return the path of a normalised PNG, or None when nothing usable was found."""
     if isinstance(entry, str):
         entry = {"name": entry}
@@ -429,7 +447,16 @@ def get_logo(entry: dict | str, cache_dir: str | Path = ".logo_cache", base_dir:
     if entry.get("website"):
         for c in find_candidates(entry["website"], name, fetch, browser, log):
             try:
-                raw = c["markup"].encode("utf-8") if c["markup"] else fetch(c["url"])
+                if c["markup"]:
+                    raw = c["markup"].encode("utf-8")
+                else:
+                    try:
+                        raw = fetch(c["url"])
+                    except Exception as first:
+                        if not browser:
+                            raise
+                        log(f"  - plain download failed ({first}); trying a real browser")
+                        raw = browser_bytes(c["url"])
                 im = normalise(raw)
                 w, h = im.size
                 if c["kind"] == "og" and not ("logo" in (c["url"] or "").lower() or 0.7 <= w / h <= 1.4):
@@ -476,6 +503,17 @@ NOT_A_NAME = {"", "none", "n/a", "na", "null", "unknown", "not available", "not 
 GUESS_TLDS = ["com", "ai", "io", "co", "in", "net", "org", "app", "so", "se", "de", "co.uk"]
 
 
+JUNK_NAME = re.compile(r"\b(partners?|customers?|clients?|countries|country|across|powers?|powered|academic|integration|reseller|"
+                       r"institutions?|universities|companies|organi[sz]ations|users|etc|various|including|such as|worldwide|"
+                       r"leading|trusted by|and more|others)\b", re.I)
+
+
+def looks_like_company(name: str) -> bool:
+    """False for descriptions such as 'Academic Business Partner', '000+ customers across 30+ countries'."""
+    n = name.strip()
+    return bool(n) and len(n.split()) <= 4 and len(n) <= 40 and not re.match(r"^[\d,.+%\s]", n) and not JUNK_NAME.search(n)
+
+
 def clean_name(raw: str) -> str:
     s = re.sub(r"\([^)]*\)|\[[^\]]*\]", "", str(raw))              # '(reseller)'
     s = re.split(r"\s+[-–—|]\s+|:\s+", s)[0]                         # 'Microsoft - cloud partner'
@@ -490,13 +528,13 @@ def split_entries(value) -> list[dict]:
     entries: list[dict] = []
     for it in items:
         if isinstance(it, dict):
-            if clean_name(it.get("name", "")):
+            if clean_name(it.get("name", "")) and looks_like_company(clean_name(it["name"])):
                 entries.append({**it, "name": clean_name(it["name"])})
             continue
         text = re.sub(r"\([^)]*\)|\[[^\]]*\]", "", str(it))
         for part in re.split(r"[,;\n|•/]|\s+and\s+", text):
             n = clean_name(part)
-            if n.lower() not in NOT_A_NAME:
+            if n.lower() not in NOT_A_NAME and looks_like_company(n):
                 entries.append({"name": n})
     seen, out = set(), []
     for e in entries:
@@ -555,7 +593,7 @@ def resolve_website(name: str, fetch: Fetcher, overrides: dict[str, str]) -> tup
 
 # ------------------------------------------------------------------ batch run
 def run_batch(schema_path, out_path, logo_dir="logos", company_website=None, domains_file=None,
-              max_per_row=4, refresh=False, fetch: Fetcher = http_get, log=print, browser=False, debug=False) -> list[dict]:
+              max_per_row=4, refresh=False, fetch: Fetcher = http_get, log=print, browser=True, debug=False) -> list[dict]:
     schema_path, out_path, logo_dir = Path(schema_path), Path(out_path), Path(logo_dir)
     ok, why = check_web(fetch) if fetch is http_get else (True, "")
     if not ok:
