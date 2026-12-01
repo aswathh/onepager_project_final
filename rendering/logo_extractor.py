@@ -41,7 +41,7 @@ try:
 except ImportError:  # pragma: no cover
     BeautifulSoup = None
 
-LOGO_ALGO = "v3"   # bump to ignore logos cached by an older version of this script
+LOGO_ALGO = "v2"   # bump to ignore logos cached by an older version of this script
 BROWSER_HEADERS = {
     "User-Agent": "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/124.0 Safari/537.36",
     "Accept": "text/html,application/xhtml+xml,image/avif,image/webp,image/svg+xml,image/*,*/*;q=0.8",
@@ -70,41 +70,14 @@ def domain_of(url: str) -> str:
     return urlparse(url).netloc.removeprefix("www.")
 
 
-def http_get(url: str, timeout: int = 15) -> bytes:
-    """Fetch a URL like a browser. Retries once; on an SSL error (corporate proxy) retries with the Windows
-    certificate store (uv add truststore). Errors are raised - never swallowed here."""
+def http_get(url: str, timeout: int = 12) -> bytes:
     if requests is None:
         raise RuntimeError("pip install requests")
-    last = None
-    origin = "{0.scheme}://{0.netloc}/".format(urlparse(url))
-    for attempt in range(2):
-        try:
-            r = requests.get(url, headers={**BROWSER_HEADERS, "Referer": origin}, timeout=timeout, allow_redirects=True)
-            r.raise_for_status()
-            if len(r.content) > MAX_BYTES:
-                raise ValueError("file too large")
-            return r.content
-        except requests.exceptions.SSLError as e:
-            try:
-                import truststore
-                truststore.inject_into_ssl()
-            except ImportError:
-                raise RuntimeError("SSL error (corporate network?). Fix: uv add truststore") from e
-            last = e
-        except (requests.exceptions.Timeout, requests.exceptions.ConnectionError) as e:
-            last = e
-    raise last
-
-
-def check_web(fetch: Fetcher = http_get, url: str = "https://www.wikipedia.org") -> tuple[bool, str]:
-    """Can this machine reach the web? -> (ok, message). Used by the UI so a blocked network is reported, not hidden."""
-    if fetch is http_get and (requests is None or BeautifulSoup is None):
-        return False, "missing packages: run  uv add requests beautifulsoup4 pillow"
-    try:
-        fetch(url)
-        return True, "ok"
-    except Exception as e:
-        return False, f"{type(e).__name__}: {e}  (set HTTP_PROXY/HTTPS_PROXY if you are behind a proxy)"
+    r = requests.get(url, headers=BROWSER_HEADERS, timeout=timeout, allow_redirects=True)
+    r.raise_for_status()
+    if len(r.content) > MAX_BYTES:
+        raise ValueError("file too large")
+    return r.content
 
 
 def rendered_html(url: str) -> str:
@@ -120,23 +93,6 @@ def rendered_html(url: str) -> str:
             return result.html or ""
 
     return asyncio.run(run())
-
-
-def browser_bytes(url: str) -> bytes:
-    """Download a file the way a real Chromium does (for CDNs that answer 403 to plain requests). Needs playwright
-    (installed with crawl4ai; run `uv run crawl4ai-setup` once). NOTE: not tested in the sandbox."""
-    from playwright.sync_api import sync_playwright
-
-    with sync_playwright() as pw:
-        browser = pw.chromium.launch()
-        try:
-            page = browser.new_context(user_agent=BROWSER_HEADERS["User-Agent"]).new_page()
-            resp = page.goto(url, wait_until="load", timeout=20000)
-            if resp is None or not resp.ok:
-                raise IOError(f"browser got {resp.status if resp else 'no response'} for {url}")
-            return resp.body()
-        finally:
-            browser.close()
 
 
 # ------------------------------------------------------------------ images
@@ -335,7 +291,7 @@ def find_candidates(website: str, name: str, fetch: Fetcher, browser: bool = Fal
     except Exception as e:
         log(f"  homepage not readable: {e}")
     cands = _from_html(html, base, host, name_n) if html and BeautifulSoup else []
-    if browser and not any(c["score"] >= 60 for c in cands):  # blocked (403) or JavaScript-built page: use a real browser
+    if browser and not any(c["score"] >= 60 for c in cands):
         try:
             cands = _from_html(rendered_html(base), base, host, name_n) or cands
             log("  used the browser-rendered page")
@@ -410,7 +366,7 @@ def wikidata_logo_bytes(name: str, fetch: Fetcher) -> Optional[bytes]:
 
 # ------------------------------------------------------------------ public API
 def get_logo(entry: dict | str, cache_dir: str | Path = ".logo_cache", base_dir: str | Path = ".",
-             fetch: Fetcher = http_get, log: Callable[[str], None] = lambda m: None, browser: bool = True) -> Optional[Path]:
+             fetch: Fetcher = http_get, log: Callable[[str], None] = lambda m: None, browser: bool = False) -> Optional[Path]:
     """Return the path of a normalised PNG, or None when nothing usable was found."""
     if isinstance(entry, str):
         entry = {"name": entry}
@@ -447,16 +403,7 @@ def get_logo(entry: dict | str, cache_dir: str | Path = ".logo_cache", base_dir:
     if entry.get("website"):
         for c in find_candidates(entry["website"], name, fetch, browser, log):
             try:
-                if c["markup"]:
-                    raw = c["markup"].encode("utf-8")
-                else:
-                    try:
-                        raw = fetch(c["url"])
-                    except Exception as first:
-                        if not browser:
-                            raise
-                        log(f"  - plain download failed ({first}); trying a real browser")
-                        raw = browser_bytes(c["url"])
+                raw = c["markup"].encode("utf-8") if c["markup"] else fetch(c["url"])
                 im = normalise(raw)
                 w, h = im.size
                 if c["kind"] == "og" and not ("logo" in (c["url"] or "").lower() or 0.7 <= w / h <= 1.4):
@@ -503,17 +450,6 @@ NOT_A_NAME = {"", "none", "n/a", "na", "null", "unknown", "not available", "not 
 GUESS_TLDS = ["com", "ai", "io", "co", "in", "net", "org", "app", "so", "se", "de", "co.uk"]
 
 
-JUNK_NAME = re.compile(r"\b(partners?|customers?|clients?|countries|country|across|powers?|powered|academic|integration|reseller|"
-                       r"institutions?|universities|companies|organi[sz]ations|users|etc|various|including|such as|worldwide|"
-                       r"leading|trusted by|and more|others)\b", re.I)
-
-
-def looks_like_company(name: str) -> bool:
-    """False for descriptions such as 'Academic Business Partner', '000+ customers across 30+ countries'."""
-    n = name.strip()
-    return bool(n) and len(n.split()) <= 4 and len(n) <= 40 and not re.match(r"^[\d,.+%\s]", n) and not JUNK_NAME.search(n)
-
-
 def clean_name(raw: str) -> str:
     s = re.sub(r"\([^)]*\)|\[[^\]]*\]", "", str(raw))              # '(reseller)'
     s = re.split(r"\s+[-–—|]\s+|:\s+", s)[0]                         # 'Microsoft - cloud partner'
@@ -528,13 +464,13 @@ def split_entries(value) -> list[dict]:
     entries: list[dict] = []
     for it in items:
         if isinstance(it, dict):
-            if clean_name(it.get("name", "")) and looks_like_company(clean_name(it["name"])):
+            if clean_name(it.get("name", "")):
                 entries.append({**it, "name": clean_name(it["name"])})
             continue
         text = re.sub(r"\([^)]*\)|\[[^\]]*\]", "", str(it))
-        for part in re.split(r"[,;\n|•/]|\s+and\s+", text):
+        for part in re.split(r"[,;\n|•]", text):
             n = clean_name(part)
-            if n.lower() not in NOT_A_NAME and looks_like_company(n):
+            if n.lower() not in NOT_A_NAME:
                 entries.append({"name": n})
     seen, out = set(), []
     for e in entries:
@@ -569,21 +505,46 @@ def homepage_matches(domain: str, name: str, fetch: Fetcher) -> Optional[bool]:
     return norm(name) in norm(_title_text(html)) or norm(name) in norm(domain)
 
 
-def resolve_website(name: str, fetch: Fetcher, overrides: dict[str, str]) -> tuple[Optional[str], str, Optional[bool]]:
-    """-> (website, how, verified). how: override | wikidata | guessed | not found.
+SEARCH_SKIP = re.compile(r"wikipedia|wikidata|linkedin|facebook|twitter|x\.com|instagram|youtube|crunchbase|bloomberg|glassdoor|zoominfo|"
+                         r"pitchbook|tracxn|g2\.com|capterra|trustpilot|reddit|medium\.com|github\.com|play\.google|apps\.apple|indeed|owler|"
+                         r"craft\.co|cbinsights|dnb\.com|yahoo|amazon\.|quora|slideshare|softwareadvice", re.I)
+
+
+def _root_domain(host: str) -> str:
+    parts = host.split(".")
+    n = 3 if len(parts) >= 3 and parts[-2] in ("co", "com", "org", "gov", "ac", "net") else 2
+    return ".".join(parts[-n:])
+
+
+def web_search_site(name: str, searcher=None) -> Optional[str]:
+    """Official website of a company via a web search (ddgs, already a dependency of this project).
+    Takes the first result that is not a directory / social site and whose domain or title contains the name."""
+    try:
+        if searcher is None:
+            from ddgs import DDGS
+            searcher = lambda q: DDGS().text(q, max_results=8)
+        for r in searcher(f"{name} official website") or []:
+            host = domain_of(r.get("href") or r.get("url") or "")
+            if host and not SEARCH_SKIP.search(host) and (norm(name) in norm(host) or norm(name) in norm(r.get("title", ""))):
+                return "https://" + _root_domain(host)
+    except Exception:
+        pass
+    return None
+
+
+def resolve_website(name: str, fetch: Fetcher, overrides: dict[str, str], searcher=None) -> tuple[Optional[str], str, Optional[bool]]:
+    """-> (website, how, verified). how: override | wikidata | web search | guessed | not found.
     verified: does the homepage title mention the name? (None = homepage could not be read)"""
     if norm(name) in overrides:
         return overrides[norm(name)], "override", True
     wd = wikidata_lookup(name, fetch)
     if wd and wd.get("website"):
         return wd["website"], "wikidata", homepage_matches(domain_of(wd["website"]), name, fetch)
-    try:  # web search for the official site (same finder the research step uses)
-        from search.ddgs_search import find_official_domain
-        dom = find_official_domain(name)
-        if dom and homepage_matches(dom, name, fetch) is not False:
-            return "https://" + dom.removeprefix("www."), "web search", homepage_matches(dom, name, fetch)
-    except Exception:
-        pass
+    site = web_search_site(name, searcher)
+    if site:
+        verified = homepage_matches(domain_of(site), name, fetch)
+        if verified is not False:
+            return site, "web search", verified
     base = norm(name)
     for tld in GUESS_TLDS:  # e.g. assessli.com, assessli.ai ... accepted only when the page title mentions the name
         if homepage_matches(f"{base}.{tld}", name, fetch):
@@ -593,11 +554,8 @@ def resolve_website(name: str, fetch: Fetcher, overrides: dict[str, str]) -> tup
 
 # ------------------------------------------------------------------ batch run
 def run_batch(schema_path, out_path, logo_dir="logos", company_website=None, domains_file=None,
-              max_per_row=4, refresh=False, fetch: Fetcher = http_get, log=print, browser=True, debug=False) -> list[dict]:
+              max_per_row=4, refresh=False, fetch: Fetcher = http_get, log=print, browser=False, debug=False, step="all", websites_file=None, searcher=None) -> list[dict]:
     schema_path, out_path, logo_dir = Path(schema_path), Path(out_path), Path(logo_dir)
-    ok, why = check_web(fetch) if fetch is http_get else (True, "")
-    if not ok:
-        raise RuntimeError(f"cannot fetch logos from the official websites: {why}")
     schema = json.load(open(schema_path, encoding="utf-8"))
     cache = logo_dir / ".cache"
     if refresh:
@@ -626,18 +584,46 @@ def run_batch(schema_path, out_path, logo_dir="logos", company_website=None, dom
         for i, e in enumerate(entries[:max_per_row]):
             slots.append({"row": row, "label": ROW_LABEL[row], "i": i, "entry": e})
 
-    # ---- resolve websites (parallel; each distinct name once)
-    names = {s["entry"]["name"] for s in slots if not s["entry"].get("website") and not s["entry"].get("logo_url") and not s["entry"].get("logo_path")}
+    # ---- STEP 1: the official website of every slot (company + partners + customers + competitors)
+    sid = lambda s: (f"{s['label']} #{s['i'] + 1}" if s["row"] != "company_logo" else s["label"])
+    wf = Path(websites_file) if websites_file else out_path.with_name(out_path.stem.replace("_with_logos", "") + "_websites.json")
+    info = {}  # slot -> (how, verified)
+    if step == "logos" and wf.exists():  # websites you have checked / edited in the file
+        saved = {(r["slot"], norm(r["name"])): r for r in json.load(open(wf, encoding="utf-8"))}
+        for s in slots:
+            r = saved.get((sid(s), norm(s["entry"]["name"])))
+            if r and r.get("website") and not s["entry"].get("website"):
+                s["entry"]["website"] = r["website"]
+                info[sid(s)] = ("from websites file", r.get("website_verified"))
+    for s in slots:
+        e = s["entry"]
+        if sid(s) not in info and (e.get("website") or e.get("logo_url") or e.get("logo_path")):
+            info[sid(s)] = ("given in schema", None)
+    names = sorted({s["entry"]["name"] for s in slots if sid(s) not in info})
     with ThreadPoolExecutor(max_workers=6) as pool:
-        resolved = dict(zip(sorted(names), pool.map(lambda n: resolve_website(n, fetch, overrides), sorted(names))))
+        resolved = dict(zip(names, pool.map(lambda n: resolve_website(n, fetch, overrides, searcher), names)))
+    for s in slots:
+        if sid(s) not in info:
+            s["entry"]["website"], how, verified = resolved[s["entry"]["name"]]
+            info[sid(s)] = (how, verified)
+    if step in ("websites", "all"):
+        rows = [{"slot": sid(s), "name": s["entry"]["name"], "website": s["entry"].get("website"), "website_from": info[sid(s)][0],
+                 "website_verified": info[sid(s)][1]} for s in slots]
+        wf.parent.mkdir(parents=True, exist_ok=True)
+        json.dump(rows, open(wf, "w", encoding="utf-8"), indent=2, ensure_ascii=False)
+        log(f"\n{'SLOT':<22}{'NAME':<22}{'OFFICIAL WEBSITE':<32}{'FOUND BY'}")
+        for r in rows:
+            flag = "" if r["website_verified"] in (True, None) else "  CHECK: title does not mention the name"
+            log(f"{r['slot']:<22}{r['name'][:20]:<22}{(r['website'] or '-')[:30]:<32}{r['website_from']}{flag}")
+        log(f"\n{sum(1 for r in rows if r['website'])}/{len(rows)} websites found -> {wf}  (edit it if one is wrong, then run --step logos)")
+        if step == "websites":
+            return rows
 
-    # ---- fetch logos
+    # ---- STEP 2: logos from those websites
     report, by_name = [], {}
     for s in slots:
         e = s["entry"]
-        how, verified = ("given in schema", None) if (e.get("website") or e.get("logo_url") or e.get("logo_path")) else (None, None)
-        if how is None:
-            e["website"], how, verified = resolved.get(e["name"], (None, "not found", None))
+        how, verified = info[sid(s)]
         msgs: list[str] = []
         def keep(m, msgs=msgs, who=e["name"]):
             msgs.append(m)
@@ -700,6 +686,9 @@ if __name__ == "__main__":
     ap.add_argument("--domains", default="company_domains.json", help='optional {"Company name": "https://official-site"} overrides')
     ap.add_argument("--max-per-row", type=int, default=4, help="logo slots per row in the template")
     ap.add_argument("--refresh", action="store_true", help="ignore cached logos and fetch again")
+    ap.add_argument("--step", choices=["all", "websites", "logos"], default="all",
+                    help="websites = only find the official websites (saved to <schema>_websites.json to check/edit); logos = fetch logos from that file; all = both")
+    ap.add_argument("--websites", help="websites json to use/write (default <schema>_websites.json)")
     ap.add_argument("--debug", action="store_true", help="print every candidate image and why it was taken or rejected")
     ap.add_argument("--browser", action="store_true", help="read the page after JavaScript ran (needs crawl4ai) for sites that build the header in the browser")
     ap.add_argument("--name", default="")
@@ -709,7 +698,7 @@ if __name__ == "__main__":
     a = ap.parse_args()
     if a.schema:
         out = a.out or str(Path(a.schema).with_name(Path(a.schema).stem + "_with_logos.json"))
-        rep = run_batch(a.schema, out, a.logo_dir, a.company_website, a.domains, a.max_per_row, a.refresh, browser=a.browser, debug=a.debug)
-        sys.exit(0 if all(r["logo_file"] for r in rep) else 1)
+        rep = run_batch(a.schema, out, a.logo_dir, a.company_website, a.domains, a.max_per_row, a.refresh, browser=a.browser, debug=a.debug, step=a.step, websites_file=a.websites)
+        sys.exit(0 if all(r.get("logo_file", r.get("website")) for r in rep) else 1)
     show = print if a.debug else (lambda m: print(m) if not m.startswith("  ") else None)
     print(get_logo({"name": a.name, "website": a.website, "logo_url": a.logo_url}, a.out_dir, log=show, browser=a.browser))
