@@ -1,784 +1,2241 @@
-"""
-Logo resolution for partners / customers / competitors / the company itself.
+# ============================================================
+# FILE: pptx_generation/logo_extractor.py
+# PURPOSE:
+#   Extract company, GTM partner, customer and competitor logos.
+#
+#   PIPELINE (identical for the company and every partner,
+#   customer and competitor):
+#
+#     1. Find the OFFICIAL WEBSITE of the organisation
+#          a. website already present in the JSON
+#          b. manual override  (company_domains.json)
+#          c. website cache    (logo_assets/.cache/websites.json)
+#          d. Wikidata         (official-website property P856)
+#          e. Web search       (DuckDuckGo, result must be validated)
+#          f. Validated domain guess (name.com / .io / .ai / .co)
+#
+#     2. Fetch the CORRECT LOGO from that official website
+#          - JSON-LD Organization logo
+#          - header / nav logo (home-link image or inline SVG)
+#          - images whose alt/class/file name carries the brand
+#          - apple-touch-icon, favicon, og:image, Google favicon
+#          Candidates are scored; logos that sit inside
+#          "customers / partners / clients / testimonials"
+#          sections are ignored so that we never pick up
+#          somebody else's logo from the homepage.
+#
+#   Logos are saved into category-specific folders and a
+#   separate JSON with the logo paths is written.
+#   The original final one-pager JSON is never modified.
+#
+# DEPENDENCIES:
+#   pip install requests beautifulsoup4 pillow cairosvg
+#   (cairosvg is optional but needed for SVG logos)
+# ============================================================
 
-For every entry {name, website?, logo_path?, logo_url?} the first usable source wins:
-  1. logo_path            local file (relative paths resolve against the schema file)
-  (before any of this, run_batch STEP 1 finds each company's official website: override -> web search -> Wikidata -> guess)
-  2. logo_url             direct image URL
-  3. the official website, candidates ranked by a score (best first):
-       JSON-LD Organization logo > the logo in the page header (<img> or inline <svg>, linked to the home page,
-       alt/filename contains the company name) > apple-touch-icon / svg icon > og:image (only if square or "logo" in the name)
-       Penalised: images inside partner / customer / carousel / award sections, footer images, generic photos.
-       Rejected: banner-shaped images, white-on-transparent logos (invisible on a white slide), tiny images.
-  4. Wikidata logo (Wikimedia Commons) when the site gave nothing good - reported as such
-  5. a tiny favicon as the very last resort (reported LOW-RES)
-  6. nothing -> the filler writes the company NAME in the slot
-
-Every logo is saved as a trimmed RGBA PNG and cached. Use --debug to see every candidate and why it was taken or rejected.
-"""
 from __future__ import annotations
 
-import difflib
+import argparse
+import base64
 import hashlib
-import io
 import json
-import time
 import os
 import re
 import shutil
-import sys
-from concurrent.futures import ThreadPoolExecutor
+import time
+
+from io import BytesIO
 from pathlib import Path
-from typing import Callable, Optional
-from urllib.parse import quote, urljoin, urlparse
+from urllib.parse import parse_qs, quote, unquote, urljoin, urlparse
 
-from PIL import Image, ImageChops, ImageStat
+import requests
 
-try:
-    import requests
-except ImportError:  # pragma: no cover
-    requests = None
-try:
-    from bs4 import BeautifulSoup
-except ImportError:  # pragma: no cover
-    BeautifulSoup = None
+from bs4 import BeautifulSoup
 
-LOGO_ALGO = "v5"   # bump to ignore logos cached by an older version of this script
-BROWSER_HEADERS = {
-    "User-Agent": "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/124.0 Safari/537.36",
-    "Accept": "text/html,application/xhtml+xml,image/avif,image/webp,image/svg+xml,image/*,*/*;q=0.8",
-    "Accept-Language": "en-US,en;q=0.9",
+from PIL import Image, ImageChops
+
+
+# ============================================================
+# CONFIGURATION
+# ============================================================
+
+USER_AGENT = (
+    "Mozilla/5.0 (Windows NT 10.0; Win64; x64) "
+    "AppleWebKit/537.36 (KHTML, like Gecko) "
+    "Chrome/120.0 Safari/537.36"
+)
+
+MAX_BYTES = 6_000_000
+
+MIN_SIDE = 24            # minimum side for real logos
+ICON_MIN_SIDE = 32       # minimum side for favicon-type fallbacks
+MAX_ASPECT_RATIO = 10.0  # reject extreme banners / strips
+
+REQUEST_TIMEOUT = 15
+
+MAX_CANDIDATES_TO_TRY = 14
+
+SEARCH_DELAY_SECONDS = 0.6   # politeness delay for web search
+
+GUESS_TLDS = [".com", ".io", ".ai", ".co"]
+
+WIKIDATA_API = "https://www.wikidata.org/w/api.php"
+
+
+# ============================================================
+# LOGO FOLDER STRUCTURE
+# ============================================================
+
+LOGO_SUBFOLDERS = {
+    "company_logo": "company",
+    "gtm_partners": "gtm_partners",
+    "key_customers": "customers",
+    "competitors": "competitors",
 }
-# Wikimedia (Wikidata / Commons) refuses browser-like or anonymous user agents; its policy asks for a descriptive one.
-WIKI_HEADERS = {
-    "User-Agent": "OnePagerLogoBot/1.0 (https://github.com/aswathh/onepager_project_full; one-pager generator) python-requests",
-    "Accept": "application/json, image/*, */*;q=0.8",
-}
-WIKI_HOSTS = ("wikidata.org", "wikimedia.org", "wikipedia.org")
-MAX_BYTES = 8_000_000
-MIN_SIDE = 24     # smaller than this is never a logo
-GOOD_SIDE = 128   # at least this big = a usable logo; smaller ones are only a last resort
 
-Fetcher = Callable[[str], bytes]  # replaceable in tests / behind a corporate proxy
+
+# ============================================================
+# JSON FIELD MAPPING
+# ============================================================
+
+ROWS = {
+    "gtm_partners": [
+        "gtm_partners",
+        "gtm_partner",
+        "partners",
+    ],
+
+    "key_customers": [
+        "key_customers",
+        "customers",
+    ],
+
+    "competitors": [
+        "competitors",
+        "main_competitors",
+    ],
+}
+
+
+ROW_LABELS = {
+    "company_logo": "Company",
+    "gtm_partners": "GTM Partners",
+    "key_customers": "Key Customers",
+    "competitors": "Main Competitors",
+}
+
+
+NAME_KEYS = [
+    "company_name",
+    "name",
+]
+
+
+WEBSITE_KEYS = [
+    "website",
+    "company_website",
+    "official_website",
+    "website_url",
+    "url",
+]
+
+
+NOT_A_NAME = {
+    "",
+    "none",
+    "n/a",
+    "na",
+    "null",
+    "unknown",
+    "not available",
+    "not specified",
+    "etc",
+    "others",
+}
+
+
+# Trailing legal suffixes that are removed when searching/matching.
+LEGAL_SUFFIXES = {
+    "inc", "incorporated", "llc", "ltd", "limited", "corp",
+    "corporation", "plc", "gmbh", "ag", "sa", "pvt", "pte",
+    "lp", "llp", "co",
+}
+
+
+# Domains that are never an organisation's own official website.
+BLOCKED_DOMAINS = (
+    "wikipedia.org", "wikidata.org", "linkedin.com", "facebook.com",
+    "twitter.com", "x.com", "instagram.com", "youtube.com",
+    "crunchbase.com", "bloomberg.com", "reuters.com", "forbes.com",
+    "glassdoor.com", "indeed.com", "zoominfo.com", "dnb.com",
+    "pitchbook.com", "g2.com", "capterra.com", "trustpilot.com",
+    "gartner.com", "owler.com", "tracxn.com", "craft.co",
+    "rocketreach.co", "apollo.io", "cbinsights.com", "yelp.com",
+    "amazon.com", "play.google.com", "apps.apple.com",
+    "github.com", "medium.com", "reddit.com", "quora.com",
+    "duckduckgo.com", "google.com", "bing.com", "yahoo.com",
+)
+
+
+# Words in an image URL that mean "this is not a company logo".
+BAD_LOGO_HINTS = (
+    "sprite", "facebook", "twitter", "linkedin", "instagram",
+    "youtube", "pinterest", "whatsapp", "tiktok", "payment",
+    "visa", "mastercard", "paypal", "badge", "trustpilot",
+    "capterra", "appstore", "app-store", "google-play",
+    "googleplay", "play-store", "avatar", "gravatar",
+    "placeholder", "pixel", "tracking", "1x1", "spacer",
+)
+
+
+# Page sections whose logos belong to OTHER companies.
+NOISE_RE = re.compile(
+    r"customer|client|partner|testimonial|trusted|carousel|"
+    r"slider|marquee|sponsor|integration|case-?stud|"
+    r"as-?seen|featured-?in|logo-?(grid|strip|wall|cloud)|"
+    r"(?<![a-z])press(?![a-z])|(?<![a-z])reviews?(?![a-z])|"
+    r"(?<![a-z])awards?(?![a-z])",
+    re.I,
+)
+
+HEADER_RE = re.compile(
+    r"header|navbar|nav-bar|masthead|topbar|top-bar|"
+    r"site-head|main-nav|navigation",
+    re.I,
+)
+
+SITE_LOGO_RE = re.compile(
+    r"site-?logo|custom-?logo|brand|navbar|header|"
+    r"main-?logo|logo-?main|logo-?default|logo-?primary",
+    re.I,
+)
+
+HOME_PATH_RE = re.compile(
+    r"^/?([a-z]{2}([-_][a-z]{2})?/?)?(index\.(html?|php))?$",
+    re.I,
+)
+
+
+# ============================================================
+# BASIC HELPERS
+# ============================================================
+
+def log(message: str) -> None:
+    """Print a progress message."""
+
+    print(message)
 
 
 def slug(text: str) -> str:
-    return re.sub(r"[^a-z0-9]+", "-", text.lower()).strip("-") or "logo"
+    """Convert a name into a safe filename."""
+
+    text = str(text or "").strip().lower()
+
+    text = re.sub(r"[^a-z0-9]+", "_", text)
+
+    text = text.strip("_")
+
+    return text or "unknown_logo"
 
 
-def norm(s: str) -> str:
-    return re.sub(r"[^a-z0-9]", "", str(s).lower())
+def normalise_name(text: str) -> str:
+    """Normalise a name for comparison."""
+
+    text = str(text or "").lower()
+
+    return re.sub(r"[^a-z0-9]", "", text)
+
+
+def strip_legal_suffix(name: str) -> str:
+    """
+    Remove bracketed notes and trailing legal suffixes.
+
+    "Acme Technologies Pvt. Ltd. (formerly Foo)"
+        -> "Acme Technologies"
+    """
+
+    text = re.sub(r"\(.*?\)", " ", str(name or ""))
+
+    tokens = re.sub(r"[.,]", " ", text).split()
+
+    while len(tokens) > 1 and tokens[-1].lower() in LEGAL_SUFFIXES:
+        tokens.pop()
+
+    return " ".join(tokens).strip()
+
+
+def clean_name(value) -> str | None:
+    """Remove empty or invalid organisation names."""
+
+    if value is None:
+        return None
+
+    name = str(value).strip()
+
+    if name.lower() in NOT_A_NAME:
+        return None
+
+    return name
 
 
 def domain_of(url: str) -> str:
+    """Extract the domain (without www.) from a website URL."""
+
     if not url:
         return ""
-    if "//" not in url:
+
+    if not url.startswith(("http://", "https://")):
         url = "https://" + url
-    return urlparse(url).netloc.removeprefix("www.")
 
-
-def http_get(url: str, timeout: int = 15) -> bytes:
-    """Fetch a URL like a browser. Retries once; on an SSL error (corporate proxy) retries with the Windows
-    certificate store (uv add truststore). Errors are raised - never swallowed here."""
-    if requests is None:
-        raise RuntimeError("pip install requests")
-    last = None
     host = urlparse(url).netloc.lower()
-    headers = WIKI_HEADERS if host.endswith(WIKI_HOSTS) else {**BROWSER_HEADERS, "Referer": f"{urlparse(url).scheme}://{host}/"}
-    for attempt in range(3):
-        try:
-            r = requests.get(url, headers=headers, timeout=timeout, allow_redirects=True)
-            if r.status_code in (429, 503) and attempt < 2:  # rate limited (Wikimedia does this on repeat runs): wait, retry
-                try:
-                    wait = min(float(r.headers.get("Retry-After", 2)), 8)
-                except ValueError:
-                    wait = 2
-                time.sleep(wait)
-                last = requests.exceptions.HTTPError(f"{r.status_code} for {url}")
+
+    if host.startswith("www."):
+        host = host[4:]
+
+    return host
+
+
+def normalise_url(url: str | None) -> str | None:
+    """Ensure that a URL has a valid scheme."""
+
+    if not url:
+        return None
+
+    url = str(url).strip()
+
+    if not url:
+        return None
+
+    if url.startswith("//"):
+        url = "https:" + url
+
+    if not url.startswith(("http://", "https://")):
+        url = "https://" + url
+
+    return url.rstrip("/")
+
+
+def site_root(url: str) -> str:
+    """Return scheme + host of a URL (the homepage)."""
+
+    parsed = urlparse(url)
+
+    return f"{parsed.scheme}://{parsed.netloc}"
+
+
+def is_blocked_domain(url: str) -> bool:
+    """True for search engines, directories, social sites, etc."""
+
+    domain = domain_of(url)
+
+    return any(
+        domain == blocked or domain.endswith("." + blocked)
+        for blocked in BLOCKED_DOMAINS
+    )
+
+
+def file_hash(value: str) -> str:
+    """Generate a SHA-256 hash for cache filenames."""
+
+    return hashlib.sha256(value.encode("utf-8")).hexdigest()
+
+
+# ============================================================
+# HTTP REQUEST
+# ============================================================
+
+def http_get_ex(
+    url: str,
+    timeout: int = REQUEST_TIMEOUT
+) -> tuple[bytes | None, str]:
+    """
+    Download content from a URL.
+
+    Returns (content, final_url_after_redirects).
+    Download size is limited to MAX_BYTES.
+    """
+
+    try:
+        response = requests.get(
+            url,
+            headers={
+                "User-Agent": USER_AGENT,
+                "Accept-Language": "en-US,en;q=0.9",
+            },
+            timeout=timeout,
+            stream=True,
+            allow_redirects=True,
+        )
+
+        response.raise_for_status()
+
+        content = bytearray()
+
+        for chunk in response.iter_content(chunk_size=8192):
+
+            if not chunk:
                 continue
-            r.raise_for_status()
-            if len(r.content) > MAX_BYTES:
-                raise ValueError("file too large")
-            return r.content
-        except requests.exceptions.SSLError as e:
-            try:
-                import truststore
-                truststore.inject_into_ssl()
-            except ImportError:
-                raise RuntimeError("SSL error (corporate network?). Fix: uv add truststore") from e
-            last = e
-        except (requests.exceptions.Timeout, requests.exceptions.ConnectionError) as e:
-            last = e
-    raise last
+
+            content.extend(chunk)
+
+            if len(content) > MAX_BYTES:
+                log(f"  Skipped oversized file: {url}")
+                return None, url
+
+        return bytes(content), response.url
+
+    except Exception as exc:
+        log(f"  Request failed: {url} ({exc})")
+        return None, url
 
 
-def check_web(fetch: Fetcher = http_get, url: str = "https://www.wikipedia.org") -> tuple[bool, str]:
-    """Can this machine reach the web? -> (ok, message). Used by the UI so a blocked network is reported, not hidden."""
-    if fetch is http_get and (requests is None or BeautifulSoup is None):
-        return False, "missing packages: run  uv add requests beautifulsoup4 pillow"
+def http_get(
+    url: str,
+    timeout: int = REQUEST_TIMEOUT
+) -> bytes | None:
+    """Download content from a URL (bytes only)."""
+
+    data, _ = http_get_ex(url, timeout=timeout)
+
+    return data
+
+
+def fetch_page(url: str, fetch=http_get) -> tuple[bytes | None, str]:
+    """
+    Fetch an HTML page and return (html, final_url).
+
+    The final URL (after redirects) is needed to resolve
+    relative logo URLs correctly. Falls back from https to http
+    for old websites.
+    """
+
+    def attempt(target: str) -> tuple[bytes | None, str]:
+
+        if fetch is http_get:
+            data, final = http_get_ex(target)
+            return data, final or target
+
+        return fetch(target), target
+
+    data, final = attempt(url)
+
+    if not data and url.startswith("https://"):
+        data, final = attempt("http://" + url[len("https://"):])
+
+    return data, final
+
+
+def decode_data_uri(uri: str) -> bytes | None:
+    """Decode a data: URI into bytes."""
+
     try:
-        fetch(url)
-        return True, "ok"
-    except Exception as e:
-        return False, f"{type(e).__name__}: {e}  (set HTTP_PROXY/HTTPS_PROXY if you are behind a proxy)"
+        header, payload = uri.split(",", 1)
 
+        if ";base64" in header:
+            return base64.b64decode(payload)
 
-def rendered_html(url: str) -> str:
-    """HTML after JavaScript ran, for sites that build their header in the browser. Needs crawl4ai (already a
-    dependency of this project). Only used with browser=True / --browser.  NOTE: not tested in the sandbox."""
-    import asyncio
+        return unquote(payload).encode("utf-8")
 
-    from crawl4ai import AsyncWebCrawler
-
-    async def run():
-        async with AsyncWebCrawler() as crawler:
-            result = await crawler.arun(url=url)
-            return result.html or ""
-
-    return asyncio.run(run())
-
-
-def browser_bytes(url: str) -> bytes:
-    """Download a file the way a real Chromium does (for CDNs that answer 403 to plain requests). Needs playwright
-    (installed with crawl4ai; run `uv run crawl4ai-setup` once). NOTE: not tested in the sandbox."""
-    from playwright.sync_api import sync_playwright
-
-    with sync_playwright() as pw:
-        browser = pw.chromium.launch()
-        try:
-            page = browser.new_context(user_agent=BROWSER_HEADERS["User-Agent"]).new_page()
-            resp = page.goto(url, wait_until="load", timeout=20000)
-            if resp is None or not resp.ok:
-                raise IOError(f"browser got {resp.status if resp else 'no response'} for {url}")
-            return resp.body()
-        finally:
-            browser.close()
-
-
-# ------------------------------------------------------------------ images
-def _svg_to_png(raw: bytes) -> bytes:
-    try:
-        import cairosvg  # needs the Cairo system library: often missing on Windows
-        return cairosvg.svg2png(bytestring=raw, output_width=600)
     except Exception:
-        pass
+        return None
+
+
+# ============================================================
+# SVG CONVERSION
+# ============================================================
+
+_SVG_WARNED = False
+
+
+def svg_to_png(data: bytes) -> bytes | None:
+    """
+    Convert SVG image data into PNG format.
+
+    Requires CairoSVG (pip install cairosvg).
+    """
+
+    global _SVG_WARNED
+
     try:
+        import cairosvg
+
+        return cairosvg.svg2png(
+            bytestring=data,
+            output_width=800,
+        )
+
+    except ImportError:
+
+        if not _SVG_WARNED:
+            log(
+                "  CairoSVG is not installed - SVG logos are "
+                "skipped. Install with: pip install cairosvg"
+            )
+            _SVG_WARNED = True
+
+        return None
+
+    except Exception as exc:
+        log(f"  SVG conversion failed: {exc}")
+        return None
+
+
+# ============================================================
+# IMAGE PROCESSING
+# ============================================================
+
+def trim_image(image: Image.Image) -> Image.Image:
+    """
+    Remove unnecessary margins around a logo.
+
+    Transparent margins are removed first.
+    A uniform opaque background margin is then trimmed.
+    """
+
+    image = image.convert("RGBA")
+
+    alpha_bbox = image.getchannel("A").getbbox()
+
+    if alpha_bbox:
+        image = image.crop(alpha_bbox)
+
+    corner = image.getpixel((0, 0))
+
+    # Only trim when the background colour is opaque.
+    if corner[3] > 0:
+
+        background = Image.new("RGBA", image.size, corner)
+
+        bbox = ImageChops.difference(image, background).getbbox()
+
+        if bbox:
+            image = image.crop(bbox)
+
+    return image
+
+
+def normalise_image(
+    data: bytes,
+    min_side: int = MIN_SIDE
+) -> Image.Image | None:
+    """
+    Convert raw bytes into a clean, trimmed RGBA image.
+
+    Supports raster formats and SVG. Rejects tiny images,
+    extreme banners and blank images.
+    """
+
+    if not data:
+        return None
+
+    try:
+
+        head = data[:4096].lower()
+
+        if b"<svg" in head:
+
+            converted = svg_to_png(data)
+
+            if converted is None:
+                return None
+
+            data = converted
+
+        image = Image.open(BytesIO(data))
+
+        image.load()
+
+        image = image.convert("RGBA")
+
+        if image.width < min_side or image.height < min_side:
+            return None
+
+        image = trim_image(image)
+
+        if image.width < min_side or image.height < min_side:
+            return None
+
+        ratio = max(image.width / image.height,
+                    image.height / image.width)
+
+        if ratio > MAX_ASPECT_RATIO:
+            return None
+
+        # Reject blank / single-colour images.
+        extrema = image.convert("RGB").getextrema()
+
+        if all(low == high for low, high in extrema) \
+                and image.getchannel("A").getextrema()[0] == 255:
+            return None
+
+        return image
+
+    except Exception as exc:
+        log(f"  Image processing failed: {exc}")
+        return None
+
+
+def save_normalised_image(
+    image: Image.Image,
+    destination: Path
+) -> Path:
+    """Save a normalised image as PNG."""
+
+    destination.parent.mkdir(parents=True, exist_ok=True)
+
+    image.save(destination, format="PNG", optimize=True)
+
+    return destination
+
+
+# ============================================================
+# JSON-LD LOGO EXTRACTION
+# ============================================================
+
+def extract_jsonld_logos(soup) -> list[str]:
+    """
+    Extract logo URLs from JSON-LD structured data.
+
+    Many company websites publish their official logo
+    through schema.org Organization markup.
+    """
+
+    results: list[str] = []
+
+    scripts = soup.find_all("script", type="application/ld+json")
+
+    def inspect(item):
+
+        if isinstance(item, dict):
+
+            logo = item.get("logo")
+
+            if isinstance(logo, str):
+                results.append(logo)
+
+            elif isinstance(logo, dict):
+
+                for key in ("url", "contentUrl"):
+                    if isinstance(logo.get(key), str):
+                        results.append(logo[key])
+
+            elif isinstance(logo, list):
+
+                for entry in logo:
+                    if isinstance(entry, str):
+                        results.append(entry)
+                    elif isinstance(entry, dict):
+                        for key in ("url", "contentUrl"):
+                            if isinstance(entry.get(key), str):
+                                results.append(entry[key])
+
+            for value in item.values():
+                inspect(value)
+
+        elif isinstance(item, list):
+
+            for value in item:
+                inspect(value)
+
+    for script in scripts:
+
         try:
-            import pymupdf
-        except ImportError:
-            import fitz as pymupdf
-        page = pymupdf.open(stream=raw, filetype="svg")[0]
-        zoom = 600 / max(page.rect.width, page.rect.height, 1)
-        return page.get_pixmap(matrix=pymupdf.Matrix(zoom, zoom), alpha=True).tobytes("png")
-    except ImportError as e:
-        raise RuntimeError("SVG logo found: install an SVG renderer with  uv add pymupdf") from e
-
-
-def _trim(im: Image.Image) -> Image.Image:
-    """Remove transparent or white margins (a coloured background is kept: it is part of the logo)."""
-    im = im.convert("RGBA")
-    alpha = im.split()[3]
-    if alpha.getextrema()[0] < 250:
-        bbox = alpha.getbbox()
-    else:
-        corner = im.getpixel((0, 0))
-        if min(corner[:3]) < 235:
-            return im
-        diff = ImageChops.difference(im, Image.new("RGBA", im.size, corner)).convert("L").point(lambda p: 255 if p > 12 else 0)
-        bbox = diff.getbbox()
-    return im.crop(bbox) if bbox else im
-
-
-def normalise(raw: bytes, max_px: int = 600) -> Image.Image:
-    """Bytes -> trimmed RGBA image, or ValueError with the reason why this is not a usable logo."""
-    if b"<svg" in raw[:4000].lower():
-        raw = _svg_to_png(raw)
-    im = Image.open(io.BytesIO(raw))
-    im.load()
-    if getattr(im, "n_frames", 1) > 1:
-        im.seek(0)
-    im = _trim(im)
-    w, h = im.size
-    if min(w, h) < MIN_SIDE:
-        raise ValueError(f"too small ({w}x{h})")
-    if w / h > 10 or h / w > 10:
-        raise ValueError(f"banner-shaped ({w}x{h}), not a logo")
-    alpha = im.split()[3]
-    if alpha.getextrema()[0] < 250:  # transparent logo: is it white (invisible on a white slide)?
-        mask = alpha.point(lambda p: 255 if p > 200 else 0)
-        if mask.getbbox() is None:
-            raise ValueError("empty image")
-        if ImageStat.Stat(im.convert("L"), mask=mask).mean[0] > 238:
-            raise ValueError("white logo on a transparent background (invisible on a white slide)")
-    elif ImageStat.Stat(im.convert("L")).mean[0] > 250 and ImageStat.Stat(im.convert("L")).stddev[0] < 6:
-        raise ValueError("blank white image")
-    im.thumbnail((max_px, max_px))
-    return im
-
-
-# ------------------------------------------------------------------ finding candidates on the website
-BAD_CTX = re.compile(r"partner|client|customer|sponsor|trusted|featured|award|press|testimonial|integration|review|badge|"
-                     r"g2|capterra|logo-?wall|carousel|marquee|slider|brands|as-seen|case-stud|social|share", re.I)
-HEADER_CTX = re.compile(r"header|navbar|nav-|topbar|masthead|site-nav|brand", re.I)
-
-
-def _descr(parts: list[str]) -> float:
-    m = re.match(r"([\d.]+)[wx]", parts[1]) if len(parts) > 1 else None
-    return float(m.group(1)) if m else 1.0
-
-
-def _img_url(img, base: str) -> Optional[str]:
-    """Real image URL of an <img>: biggest srcset entry, lazy-load attributes, then src (data: URIs are skipped)."""
-    srcset = img.get("srcset") or img.get("data-srcset")
-    if srcset:
-        parts = [p.strip().split() for p in srcset.split(",") if p.strip()]
-        if parts:
-            return urljoin(base, max(parts, key=_descr)[0])
-    for attr in ("data-src", "data-lazy-src", "data-original", "data-lazy", "src"):
-        v = img.get(attr)
-        if v and not v.startswith("data:"):
-            return urljoin(base, v)
-    return None
-
-
-def _context(el):
-    anc = list(el.parents)[:7]
-    names = [p.name for p in anc]
-    cls = " ".join(" ".join(p.get("class", [])) + " " + (p.get("id") or "") for p in anc)
-    return names, cls
-
-
-def _is_home_link(el, base: str, host: str) -> bool:
-    a = el if el.name == "a" else el.find_parent("a")
-    if a is None:
-        return False
-    href = a.get("href", "")
-    full = urljoin(base, href)
-    return href in ("", "/", "#", "./") or (urlparse(full).path in ("", "/") and domain_of(full) in (host, ""))
-
-
-def _score(el, attrs: str, name_n: str, base: str, host: str) -> int:
-    names, cls = _context(el)
-    low = attrs.lower()
-    s = 0
-    if "header" in names or "nav" in names or HEADER_CTX.search(cls):
-        s += 30
-    if "footer" in names or "footer" in cls.lower():
-        s -= 15
-    if "logo" in low:
-        s += 25
-    if name_n and name_n in norm(attrs):
-        s += 25
-    if _is_home_link(el, base, host):
-        s += 25
-    if BAD_CTX.search(low + " " + cls):
-        s -= 60
-    return s
-
-
-def _from_html(html: str, base: str, host: str, name_n: str) -> list[dict]:
-    soup = BeautifulSoup(html, "html.parser")
-    out: list[dict] = []
-    add = lambda kind, score, url=None, markup=None: out.append({"kind": kind, "score": score, "url": url, "markup": markup})
-
-    for tag in soup.find_all("script", type="application/ld+json"):  # structured data: the official logo
-        try:
-            blob = json.loads(tag.string or "")
+            data = json.loads(script.string or script.get_text())
         except Exception:
             continue
-        nodes = []
-        for node in blob if isinstance(blob, list) else [blob]:
-            nodes += node.get("@graph", [node]) if isinstance(node, dict) else []
-        for node in nodes:
-            logo = node.get("logo") if isinstance(node, dict) else None
-            logo = logo.get("url") if isinstance(logo, dict) else (logo[0] if isinstance(logo, list) and logo else logo)
-            if isinstance(logo, str):
-                add("jsonld", 95, urljoin(base, logo))
-    og_logo = soup.find("meta", property="og:logo")
-    if og_logo and og_logo.get("content"):
-        add("jsonld", 80, urljoin(base, og_logo["content"]))
 
-    for img in soup.find_all("img"):
-        url = _img_url(img, base)
-        if not url:
-            continue
-        attrs = " ".join([url.rsplit("/", 1)[-1], img.get("alt", ""), " ".join(img.get("class", [])), img.get("id", ""), img.get("title", "")])
-        sc = _score(img, attrs, name_n, base, host)
-        if sc >= 30:
-            add("img", sc + (5 if url.split("?")[0].lower().endswith(".svg") else 0), url)
+        inspect(data)
 
-    svgs = []
-    for svg in soup.find_all("svg"):  # many sites draw the header logo as an inline <svg>
-        attrs = " ".join([" ".join(svg.get("class", [])), svg.get("id", ""), svg.get("aria-label", ""), svg.get("role", ""),
-                          (svg.find("title").get_text() if svg.find("title") else "")])
-        if re.search(r"icon|social|arrow|chevron|search|menu|close|caret", attrs, re.I) and "logo" not in attrs.lower():
-            continue
-        sc = _score(svg, attrs, name_n, base, host) + 15
-        if sc >= 50:
-            markup = str(svg)
-            if "xmlns=" not in markup[:300]:
-                markup = markup.replace("<svg", '<svg xmlns="http://www.w3.org/2000/svg"', 1)
-            svgs.append((sc, markup))
-    for sc, markup in sorted(svgs, reverse=True)[:3]:
-        add("svg", sc, None, markup)
+    return results
 
-    for link in soup.find_all("link", rel=True):
-        rel, href = " ".join(link["rel"]).lower(), link.get("href")
-        if not href or "icon" not in rel:
+
+# ============================================================
+# HTML HELPERS FOR LOGO DISCOVERY
+# ============================================================
+
+def attr_text(tag) -> str:
+    """Join class / id / aria-label of a tag into one string."""
+
+    classes = tag.get("class", [])
+
+    if isinstance(classes, list):
+        classes = " ".join(classes)
+
+    return " ".join([
+        str(classes or ""),
+        str(tag.get("id", "") or ""),
+        str(tag.get("aria-label", "") or ""),
+    ])
+
+
+def ancestors(tag, depth: int = 8):
+    """Yield up to `depth` parent tags."""
+
+    node = tag.parent
+    count = 0
+
+    while node is not None and count < depth:
+
+        if getattr(node, "name", None):
+            yield node
+
+        node = node.parent
+        count += 1
+
+
+def in_noise_section(tag) -> bool:
+    """True if the tag sits inside a customers/partners/etc. block."""
+
+    for parent in ancestors(tag):
+
+        if NOISE_RE.search(attr_text(parent)):
+            return True
+
+    return False
+
+
+def in_header_section(tag) -> bool:
+    """True if the tag sits inside a header / navigation block."""
+
+    for parent in ancestors(tag):
+
+        if parent.name in ("header", "nav"):
+            return True
+
+        if HEADER_RE.search(attr_text(parent)):
+            return True
+
+    return False
+
+
+def links_home(anchor, base_url: str) -> bool:
+    """True if an <a> tag points to the site's homepage."""
+
+    if anchor is None:
+        return False
+
+    href = (anchor.get("href") or "").strip()
+
+    if href in ("", "#", "/", "./"):
+        return True
+
+    parsed = urlparse(urljoin(base_url, href))
+
+    root = urlparse(base_url)
+
+    if domain_of(parsed.netloc) != domain_of(root.netloc):
+        return False
+
+    return bool(HOME_PATH_RE.match(parsed.path or "/"))
+
+
+def closest_anchor(tag):
+    """Return the nearest enclosing <a> tag, if any."""
+
+    for parent in ancestors(tag, depth=4):
+
+        if parent.name == "a":
+            return parent
+
+    return None
+
+
+def pick_image_source(img) -> str | None:
+    """Return the best usable image URL of an <img> tag."""
+
+    for attribute in (
+        "src",
+        "data-src",
+        "data-lazy-src",
+        "data-original",
+    ):
+
+        value = (img.get(attribute) or "").strip()
+
+        if not value:
             continue
-        side = max([int(n) for n in re.findall(r"\d+", link.get("sizes", ""))] or [0])
-        if "apple-touch-icon" in rel:
-            add("icon", 45, urljoin(base, href))
-        elif href.lower().split("?")[0].endswith(".svg"):
-            add("icon", 40, urljoin(base, href))
-        elif side >= 128:
-            add("icon", 38, urljoin(base, href))
+
+        # Skip lazy-load placeholders.
+        if value.startswith("data:image/gif"):
+            continue
+
+        return value
+
+    srcset = (img.get("srcset") or img.get("data-srcset") or "").strip()
+
+    if srcset:
+
+        parts = [p.strip().split(" ")[0] for p in srcset.split(",")]
+
+        parts = [p for p in parts if p]
+
+        if parts:
+            return parts[-1]   # usually the largest
+
+    return None
+
+
+def icon_size_bonus(link) -> int:
+    """Small score bonus for larger declared icon sizes."""
+
+    sizes = str(link.get("sizes", "") or "").lower()
+
+    match = re.search(r"(\d+)x\d+", sizes)
+
+    if match:
+        return min(int(match.group(1)) // 64, 5)
+
+    if str(link.get("href", "")).lower().endswith(".svg"):
+        return 5
+
+    return 0
+
+
+# ============================================================
+# LOGO CANDIDATE DISCOVERY
+# ============================================================
+
+def find_logo_candidates(
+    website: str,
+    name: str,
+    fetch=http_get
+) -> list[dict]:
+    """
+    Find and rank possible logo images on an official website.
+
+    Score guide (higher is better):
+
+      100  JSON-LD Organization logo
+       90+ header/nav logo (home-link image or logo-named image)
+       92  inline <svg> logo inside the header
+       75  image with logo + brand name in alt/class/file name
+       65  image with site-logo / brand / navbar class
+       60  home-link image carrying the brand name
+       50  og:image whose URL says "logo"
+       35  apple-touch-icon
+       30  <link rel="icon">
+       22  og:image
+       15  other image containing "logo"
+       12  /favicon.ico
+        5  Google favicon service (last resort)
+
+    Logos inside customer / partner / testimonial sections
+    are ignored.
+    """
+
+    website = normalise_url(website)
+
+    if not website:
+        return []
+
+    root = site_root(website)
+
+    candidates: dict[str, dict] = {}
+
+    def add(value, score, source, data=None):
+
+        if not value:
+            return
+
+        value = str(value).strip()
+
+        if not value or value.startswith(("javascript:", "#")):
+            return
+
+        if value.startswith("data:"):
+            url = value
+
         else:
-            add("favicon", 8, urljoin(base, href))
-    for prop, sc in (("og:image", 22), ("twitter:image", 20)):
-        m = soup.find("meta", property=prop) or soup.find("meta", attrs={"name": prop})
-        if m and m.get("content"):
-            add("og", sc, urljoin(base, m["content"]))
-    return out
+            url = urljoin(base_url + "/", value)
 
+        lowered = url.lower()
 
-def find_candidates(website: str, name: str, fetch: Fetcher, browser: bool = False, log=lambda m: None) -> list[dict]:
-    base = website if "//" in website else "https://" + website
-    host, name_n = domain_of(base), norm(name)
-    html = ""
-    try:
-        html = fetch(base).decode("utf-8", "ignore")
-    except Exception as e:
-        log(f"  homepage not readable: {e}")
-    cands = _from_html(html, base, host, name_n) if html and BeautifulSoup else []
-    if browser and not any(c["score"] >= 60 for c in cands):  # blocked (403) or JavaScript-built page: use a real browser
+        if not url.startswith("data:") and any(
+            hint in lowered for hint in BAD_LOGO_HINTS
+        ):
+            return
+
+        existing = candidates.get(url)
+
+        if existing and existing["score"] >= score:
+            return
+
+        candidates[url] = {
+            "url": url,
+            "score": score,
+            "source": source,
+            "data": data,
+        }
+
+    html, final_url = fetch_page(root, fetch)
+
+    base_url = final_url or root
+
+    name_key = normalise_name(strip_legal_suffix(name))
+
+    soup = None
+
+    if html:
+
         try:
-            cands = _from_html(rendered_html(base), base, host, name_n) or cands
-            log("  used the browser-rendered page")
-        except Exception as e:
-            log(f"  browser rendering failed: {e}")
-    cands += [{"kind": "icon", "score": 30, "url": urljoin(base, "/apple-touch-icon.png"), "markup": None},
-              {"kind": "favicon", "score": 8, "url": urljoin(base, "/favicon.ico"), "markup": None},
-              {"kind": "favicon", "score": 4, "url": f"https://www.google.com/s2/favicons?domain={host}&sz=128", "markup": None},
-              {"kind": "favicon", "score": 3, "url": f"https://icons.duckduckgo.com/ip3/{host}.ico", "markup": None}]
-    seen, ordered = set(), []
-    for c in sorted(cands, key=lambda c: -c["score"]):
-        key = c["url"] or hashlib.md5(c["markup"].encode()).hexdigest()
-        if key not in seen:
-            seen.add(key)
-            ordered.append(c)
-    return ordered[:14]
+            soup = BeautifulSoup(html, "html.parser")
+        except Exception:
+            soup = None
+
+    if soup is not None:
+
+        base_tag = soup.find("base", href=True)
+
+        if base_tag:
+            base_url = urljoin(base_url, base_tag["href"])
+
+        # ----------------------------------------------------
+        # 1. JSON-LD logos
+        # ----------------------------------------------------
+
+        for logo in extract_jsonld_logos(soup):
+            add(logo, 100, "json-ld")
+
+        # ----------------------------------------------------
+        # 2. Inline SVG logos in the header
+        # ----------------------------------------------------
+
+        svg_count = 0
+
+        for svg in soup.find_all("svg"):
+
+            if svg_count >= 3:
+                break
+
+            text = attr_text(svg)
+
+            anchor = closest_anchor(svg)
+
+            looks_like_logo = (
+                "logo" in text.lower()
+                or (anchor is not None
+                    and links_home(anchor, base_url)
+                    and in_header_section(svg))
+            )
+
+            if not looks_like_logo or in_noise_section(svg):
+                continue
+
+            markup = str(svg)
+
+            if len(markup) > 500_000 or "<path" not in markup \
+                    and "<g" not in markup and "<image" not in markup:
+                continue
+
+            if "xmlns=" not in markup[:300]:
+                markup = markup.replace(
+                    "<svg",
+                    '<svg xmlns="http://www.w3.org/2000/svg"',
+                    1,
+                )
+
+            svg_count += 1
+
+            add(
+                f"inline-svg:{svg_count}",
+                92,
+                "inline-svg",
+                data=markup.encode("utf-8"),
+            )
+
+        # ----------------------------------------------------
+        # 3. <img> logos
+        # ----------------------------------------------------
+
+        for img in soup.find_all("img"):
+
+            src = pick_image_source(img)
+
+            if not src:
+                continue
+
+            description = " ".join([
+                str(img.get("alt", "") or ""),
+                attr_text(img),
+                str(img.get("title", "") or ""),
+                src,
+            ]).lower()
+
+            has_logo = "logo" in description
+
+            name_in_desc = bool(
+                name_key and name_key in normalise_name(description)
+            )
+
+            anchor = closest_anchor(img)
+
+            home_link = links_home(anchor, base_url) if anchor else False
+
+            if in_noise_section(img):
+                continue
+
+            in_header = in_header_section(img)
+
+            score = None
+
+            if in_header and (has_logo or home_link or name_in_desc):
+
+                score = 90
+
+                if home_link:
+                    score += 5
+
+                if name_in_desc:
+                    score += 3
+
+            elif has_logo and name_in_desc:
+                score = 75
+
+            elif has_logo and SITE_LOGO_RE.search(description):
+                score = 65
+
+            elif home_link and name_in_desc:
+                score = 60
+
+            elif has_logo:
+                score = 15
+
+            if score is None:
+                continue
+
+            if src.lower().split("?")[0].endswith(".svg"):
+                score += 2
+
+            add(src, score, "img")
+
+        # ----------------------------------------------------
+        # 4. Icons and social-preview image
+        # ----------------------------------------------------
+
+        for link in soup.find_all("link"):
+
+            rel = link.get("rel", [])
+
+            if isinstance(rel, str):
+                rel = [rel]
+
+            rel_text = " ".join(rel).lower()
+
+            href = link.get("href")
+
+            if not href:
+                continue
+
+            if "apple-touch-icon" in rel_text:
+                add(href, 35 + icon_size_bonus(link), "apple-touch-icon")
+
+            elif "icon" in rel_text and "mask-icon" not in rel_text:
+                add(href, 30 + icon_size_bonus(link), "favicon")
+
+        for meta in soup.find_all("meta"):
+
+            prop = (
+                meta.get("property") or meta.get("name") or ""
+            ).lower()
+
+            if prop in ("og:image", "twitter:image"):
+
+                content = meta.get("content") or ""
+
+                score = 50 if "logo" in content.lower() else 22
+
+                add(content, score, "og:image")
+
+    # --------------------------------------------------------
+    # 5. Standard fallbacks (work even if the homepage failed)
+    # --------------------------------------------------------
+
+    add("/favicon.ico", 12, "favicon.ico")
+
+    add(
+        "https://www.google.com/s2/favicons?domain="
+        f"{domain_of(root)}&sz=256",
+        5,
+        "google-favicon",
+    )
+
+    ranked = sorted(
+        candidates.values(),
+        key=lambda item: item["score"],
+        reverse=True,
+    )
+
+    return ranked
 
 
-def _desc(c: dict) -> str:
-    return f"{c['kind']} (score {c['score']}) {c['url'] or 'inline <svg> in the page'}"
+# ============================================================
+# LOGO DOWNLOAD AND CACHE
+# ============================================================
 
+def get_logo(
+    entry,
+    cache_dir: Path,
+    base_dir: Path,
+    fetch=http_get,
+    refresh: bool = False
+) -> tuple[Path | None, str | None]:
+    """
+    Get a logo for one company or organisation.
 
-# ------------------------------------------------------------------ more fallbacks (used only when the company site gave nothing good)
-def wikipedia_logo_bytes(name: str, fetch: Fetcher) -> Optional[bytes]:
-    """The logo image of the company's Wikipedia article (infobox image whose file name contains 'logo')."""
-    for title in (name, f"{name} (company)"):
-        j = json.loads(fetch("https://en.wikipedia.org/w/api.php?action=query&format=json&redirects=1&prop=pageimages|description"
-                             f"&piprop=original&titles={quote(title)}"))
-        for pg in (j.get("query", {}).get("pages") or {}).values():
-            src, desc = (pg.get("original") or {}).get("source"), pg.get("description", "") or ""
-            sim = difflib.SequenceMatcher(None, norm(re.sub(r"\(.*?\)", "", pg.get("title", ""))), norm(name)).ratio()
-            if src and "logo" in src.lower() and sim >= 0.8 and GOOD_DESC.search(desc) and not BAD_DESC.search(desc):
-                return fetch(src)
-    return None
+    Entry format (dictionary):
+        {
+            "name": "Company Name",
+            "website": "https://example.com",   # official website
+            "logo_url": "https://example.com/logo.png",   # optional
+            "logo_path": "logos/company.png"               # optional
+        }
 
+    Returns:
+        (path_to_cached_png, description_of_source)
+        or (None, None)
+    """
 
-def simpleicons_bytes(name: str, fetch: Fetcher) -> Optional[bytes]:
-    """Brand-coloured SVG from the Simple Icons project (icon mark of well-known brands)."""
-    return fetch(f"https://cdn.simpleicons.org/{norm(name)}")
-
-
-# ------------------------------------------------------------------ Wikidata: official website + logo of a company name
-_WD_CACHE: dict = {}
-GOOD_DESC = re.compile(r"compan|corporation|software|startup|platform|organi[sz]ation|enterprise|brand|manufacturer|provider|firm|business|technology|service|university|institute|vendor", re.I)
-BAD_DESC = re.compile(r"film|album|song|band|novel|village|river|surname|given name|disambiguation|concept|person|footballer|politician|species", re.I)
-
-
-def _claim(claims: dict, pid: str) -> Optional[str]:
-    for c in claims.get(pid, []):
-        v = c.get("mainsnak", {}).get("datavalue", {}).get("value")
-        if isinstance(v, str) and v:
-            return v
-    return None
-
-
-def wikidata_lookup(name: str, fetch: Fetcher) -> Optional[dict]:
-    """Best Wikidata item for a company name -> {'website', 'logo', 'id', 'desc'} (item must have a website or logo)."""
-    key = (norm(name), id(fetch))
-    if key in _WD_CACHE:
-        return _WD_CACHE[key]
-    result, failed = None, False
-    try:
-        api = "https://www.wikidata.org/w/api.php?format=json"
-        found = json.loads(fetch(f"{api}&action=wbsearchentities&search={quote(name)}&language=en&type=item&limit=8"))
-        hits = []
-        for h in found.get("search", []):
-            sim = difflib.SequenceMatcher(None, norm(h.get("label", "")), norm(name)).ratio()
-            if sim >= 0.8:
-                desc = h.get("description", "") or ""
-                hits.append((sim * 10 + (6 if GOOD_DESC.search(desc) else 0) - (8 if BAD_DESC.search(desc) else 0), h))
-        hits.sort(key=lambda t: -t[0])
-        if hits:
-            ents = json.loads(fetch(f"{api}&action=wbgetentities&props=claims&ids={'|'.join(h['id'] for _, h in hits)}")).get("entities", {})
-            for _, h in hits:
-                claims = ents.get(h["id"], {}).get("claims", {})
-                site, logo = _claim(claims, "P856"), _claim(claims, "P154")
-                if site or logo:
-                    result = {"website": site, "logo": logo, "id": h["id"], "desc": h.get("description", "")}
-                    break
-    except Exception:
-        result, failed = None, True
-    if not failed:  # only real answers (including "no such item") are cached
-        _WD_CACHE[key] = result
-    return result
-
-
-def wikidata_logo_bytes(name: str, fetch: Fetcher) -> Optional[bytes]:
-    wd = wikidata_lookup(name, fetch)
-    if wd and wd.get("logo"):
-        return fetch("https://commons.wikimedia.org/wiki/Special:FilePath/" + quote(wd["logo"]) + "?width=600")
-    return None
-
-
-# ------------------------------------------------------------------ public API
-def get_logo(entry: dict | str, cache_dir: str | Path = ".logo_cache", base_dir: str | Path = ".",
-             fetch: Fetcher = http_get, log: Callable[[str], None] = lambda m: None, browser: bool = True) -> Optional[Path]:
-    """Return the path of a normalised PNG, or None when nothing usable was found."""
     if isinstance(entry, str):
         entry = {"name": entry}
-    name = entry.get("name", "")
-    cache = Path(cache_dir)
-    cache.mkdir(parents=True, exist_ok=True)
-    key = domain_of(entry.get("website", "")) or slug(name)
-    tag = hashlib.md5(json.dumps([LOGO_ALGO, entry.get("logo_path"), entry.get("logo_url"), key]).encode()).hexdigest()[:6]
-    out = cache / f"{slug(key)}-{tag}.png"
-    if out.exists():
-        return out
 
-    def save(im: Image.Image, source: str) -> Path:
-        im.save(out)
-        log(f"logo for {name or key!r} from {source}")
-        return out
+    if not isinstance(entry, dict):
+        return None, None
 
-    if entry.get("logo_path"):
-        p = Path(entry["logo_path"])
-        p = p if p.is_absolute() else Path(base_dir) / p
-        try:
-            if p.exists():
-                return save(normalise(p.read_bytes()), str(p))
-        except Exception as e:
-            log(f"  logo_path not usable: {e}")
-        log(f"  logo_path not usable: {p}")
-    if entry.get("logo_url"):
-        try:
-            return save(normalise(fetch(entry["logo_url"])), entry["logo_url"])
-        except Exception as e:
-            log(f"  logo_url failed: {e}")
+    name = clean_name(entry.get("name") or entry.get("company_name"))
 
-    best_low = None
-    if entry.get("website"):
-        for c in find_candidates(entry["website"], name, fetch, browser, log):
+    if not name:
+        return None, None
+
+    cache_dir.mkdir(parents=True, exist_ok=True)
+
+    # --------------------------------------------------------
+    # 1. Local logo path supplied in the JSON
+    # --------------------------------------------------------
+
+    local_logo = entry.get("logo_path")
+
+    if local_logo:
+
+        local_path = Path(local_logo)
+
+        if not local_path.is_absolute():
+            local_path = base_dir / local_path
+
+        if local_path.exists():
+
             try:
-                if c["markup"]:
-                    raw = c["markup"].encode("utf-8")
-                else:
-                    try:
-                        raw = fetch(c["url"])
-                    except Exception as first:
-                        if not browser:
-                            raise
-                        log(f"  - plain download failed ({first}); trying a real browser")
-                        raw = browser_bytes(c["url"])
-                im = normalise(raw)
-                w, h = im.size
-                if c["kind"] == "og" and not ("logo" in (c["url"] or "").lower() or 0.7 <= w / h <= 1.4):
-                    raise ValueError("social-media card, not a logo")
-            except Exception as e:
-                log(f"  - rejected {_desc(c)}: {e}")
-                continue
-            if max(w, h) >= GOOD_SIDE:
-                return save(im, c["url"] or "inline <svg> in the page")
-            log(f"  - low resolution {_desc(c)}: {w}x{h}")
-            if best_low is None or max(im.size) > max(best_low[1].size):
-                best_low = (c, im)
-    try:
-        raw = wikidata_logo_bytes(name, fetch) if name else None
-        if raw:
-            return save(normalise(raw), "Wikimedia Commons (Wikidata logo, not from the company site)")
-    except Exception as e:
-        log(f"  - wikidata logo failed: {e}")
-    for label, fn in (("Wikipedia infobox logo", wikipedia_logo_bytes), ("Simple Icons brand mark", simpleicons_bytes)):
-        try:
-            raw = fn(name, fetch) if name else None
-            if raw:
-                return save(normalise(raw), f"{label} (not from the company site)")
-        except Exception as e:
-            log(f"  - {label} failed: {e}")
-    if best_low:
-        return save(best_low[1], (best_low[0]["url"] or "inline <svg>") + " (LOW-RES)")
-    log(f"no logo found for {name or key!r}; the name will be written instead")
-    return None
 
+                image = Image.open(local_path)
 
-# =====================================================================
-# BATCH MODE: read the final schema, find the official website of every company that needs a logo,
-# fetch the logos, and write a copy of the schema that fill_template.py can use.
-#
-# The 13 logo places of the one-pager:
-#   1 company logo (top-left)            from the company's own website
-#   4 GTM Partners                       each partner's official website
-#   4 Key Customers                      each customer's official website
-#   4 Main Competitors                   each competitor's official website
-# =====================================================================
-ROWS = {  # row -> keys it may have in the schema (first one found is used)
-    "gtm_partners": ["gtm_partners", "gtm_partner", "partners"],
-    "key_customers": ["key_customers", "customers"],
-    "competitors": ["main_competitors", "competitors"],
-}
-ROW_LABEL = {"gtm_partners": "GTM Partners", "key_customers": "Key Customers", "competitors": "Main Competitors"}
-NAME_KEYS = ["company_name", "name"]
-SITE_KEYS = ["website", "company_website", "official_website", "website_url", "url"]
-NOT_A_NAME = {"", "none", "n/a", "na", "null", "unknown", "not available", "not specified", "etc", "others"}
-GUESS_TLDS = ["com", "ai", "io", "co", "in", "net", "org", "app", "so", "se", "de", "co.uk"]
+                image.load()
 
+                image = trim_image(image)
 
-JUNK_NAME = re.compile(r"\b(partners?|customers?|clients?|countries|country|across|powers?|powered|academic|integration|reseller|"
-                       r"institutions?|universities|companies|organi[sz]ations|users|etc|various|including|such as|worldwide|"
-                       r"leading|trusted by|and more|others)\b", re.I)
+                destination = cache_dir / f"{slug(name)}_local.png"
 
+                return (
+                    save_normalised_image(image, destination),
+                    "local file",
+                )
 
-def looks_like_company(name: str) -> bool:
-    """False for descriptions such as 'Academic Business Partner', '000+ customers across 30+ countries'."""
-    n = name.strip()
-    return bool(n) and len(n.split()) <= 4 and len(n) <= 40 and not re.match(r"^[\d,.+%\s]", n) and not JUNK_NAME.search(n)
+            except Exception as exc:
 
+                log(f"  Local logo could not be read: "
+                    f"{local_path} ({exc})")
 
-def clean_name(raw: str) -> str:
-    s = re.sub(r"\([^)]*\)|\[[^\]]*\]", "", str(raw))              # '(reseller)'
-    s = re.split(r"\s+[-–—|]\s+|:\s+", s)[0]                         # 'Microsoft - cloud partner'
-    return s.strip(" .,;\"'")
+    # --------------------------------------------------------
+    # 2. Cache lookup
+    # --------------------------------------------------------
 
+    website = normalise_url(
+        entry.get("website")
+        or entry.get("company_website")
+        or entry.get("official_website")
+        or entry.get("website_url")
+    )
 
-def split_entries(value) -> list[dict]:
-    """None | 'A, B; C' | ['A', 'B'] | [{'name': 'A', 'website': ...}]  ->  [{'name': ...}, ...] (deduplicated)"""
-    if value is None:
-        return []
-    items = value if isinstance(value, list) else [value]
-    entries: list[dict] = []
-    for it in items:
-        if isinstance(it, dict):
-            if clean_name(it.get("name", "")) and looks_like_company(clean_name(it["name"])):
-                entries.append({**it, "name": clean_name(it["name"])})
+    logo_url = entry.get("logo_url")
+
+    cache_key = file_hash(str(logo_url or website or name))
+
+    cached_file = cache_dir / f"{cache_key}.png"
+
+    if cached_file.exists() and not refresh:
+        return cached_file, "cache"
+
+    # --------------------------------------------------------
+    # 3. Direct logo URL supplied in the JSON
+    # --------------------------------------------------------
+
+    if logo_url:
+
+        data = fetch(logo_url)
+
+        image = normalise_image(data) if data else None
+
+        if image:
+
+            return (
+                save_normalised_image(image, cached_file),
+                logo_url,
+            )
+
+    # --------------------------------------------------------
+    # 4. Discover the logo on the OFFICIAL website
+    # --------------------------------------------------------
+
+    if not website:
+
+        log(f"  No official website available for {name}")
+
+        return None, None
+
+    candidates = find_logo_candidates(website, name, fetch=fetch)
+
+    for candidate in candidates[:MAX_CANDIDATES_TO_TRY]:
+
+        if candidate.get("data"):
+            data = candidate["data"]
+
+        elif candidate["url"].startswith("data:"):
+            data = decode_data_uri(candidate["url"])
+
+        else:
+            data = fetch(candidate["url"])
+
+        if not data:
             continue
-        text = re.sub(r"\([^)]*\)|\[[^\]]*\]", "", str(it))
-        for part in re.split(r"[,;\n|•/]|\s+and\s+", text):
-            n = clean_name(part)
-            if n.lower() not in NOT_A_NAME and looks_like_company(n):
-                entries.append({"name": n})
-    seen, out = set(), []
-    for e in entries:
-        if norm(e["name"]) not in seen:
-            seen.add(norm(e["name"]))
-            out.append(e)
-    return out
 
+        min_side = (
+            MIN_SIDE if candidate["score"] >= 40 else ICON_MIN_SIDE
+        )
 
-def _find(schema: dict, keys: list[str]):
-    """(container dict, key) for the first key found at the top level or inside a section such as 'company'."""
-    for container in [schema] + [v for v in schema.values() if isinstance(v, dict)]:
-        for k in keys:
-            if k in container:
-                return container, k
+        image = normalise_image(data, min_side=min_side)
+
+        if image:
+
+            description = (
+                f"{candidate['source']} "
+                f"(score {candidate['score']}): "
+                f"{candidate['url'][:120]}"
+            )
+
+            log(f"  Logo found: {description}")
+
+            return (
+                save_normalised_image(image, cached_file),
+                description,
+            )
+
+    log(f"  No usable logo found for {name}")
+
     return None, None
 
 
-# ------------------------------------------------------------------ official website of a company name
-def _title_text(html: str) -> str:
-    bits = re.findall(r"<title[^>]*>(.*?)</title>", html, re.I | re.S)
-    bits += re.findall(r'property=["\']og:(?:site_name|title)["\'][^>]*content=["\']([^"\']+)', html, re.I)
-    return " ".join(bits)
+# ============================================================
+# JSON FIELD HELPERS
+# ============================================================
 
+def find_field(data: dict, keys: list[str]):
+    """
+    Find a field at the top level or one level inside
+    a nested dictionary.
+    """
 
-def homepage_matches(domain: str, name: str, fetch: Fetcher) -> Optional[bool]:
-    """Does the homepage mention the company name in its title? None = homepage could not be fetched."""
-    try:
-        html = fetch("https://" + domain).decode("utf-8", "ignore")
-    except Exception:
+    if not isinstance(data, dict):
         return None
-    return norm(name) in norm(_title_text(html)) or norm(name) in norm(domain)
+
+    for key in keys:
+
+        if key in data and data[key] is not None:
+            return data[key]
+
+    for value in data.values():
+
+        if isinstance(value, dict):
+
+            for key in keys:
+
+                if key in value and value[key] is not None:
+                    return value[key]
+
+    return None
 
 
-def resolve_website(name: str, fetch: Fetcher, overrides: dict[str, str]) -> tuple[Optional[str], str, Optional[bool]]:
-    """STEP 1 of every logo: find the OFFICIAL website of a company (same finder the research step uses for the main company).
-    Order: your company_domains.json -> web search (find_official_domain) -> Wikidata -> guessed domains.
-    -> (website, how, verified); verified = the homepage title mentions the name (None = homepage unreadable)."""
-    if norm(name) in overrides:
-        return overrides[norm(name)], "override", True
-    doubtful = None  # a candidate whose homepage does not mention the name: used only if nothing better turns up
+def split_entries(value) -> list:
+    """
+    Convert JSON values into a list of organisation entries.
+
+    Supported:
+      - None
+      - String ("A, B; C")
+      - List of strings
+      - List of dictionaries
+      - Single dictionary
+
+    Duplicate names are removed while preserving order.
+    """
+
+    if value is None:
+        return []
+
+    if isinstance(value, list):
+        entries = value
+
+    elif isinstance(value, dict):
+        entries = [value]
+
+    elif isinstance(value, str):
+
+        value = value.strip()
+
+        if not value or value.lower() in NOT_A_NAME:
+            return []
+
+        entries = re.split(r"[,;\n]+", value)
+
+    else:
+        return []
+
+    results = []
+
+    seen = set()
+
+    for item in entries:
+
+        if isinstance(item, dict):
+
+            name = clean_name(
+                item.get("name") or item.get("company_name")
+            )
+
+            if not name:
+                continue
+
+            key = normalise_name(name)
+
+            if key in seen:
+                continue
+
+            seen.add(key)
+
+            cleaned = dict(item)
+
+            cleaned["name"] = name
+
+            results.append(cleaned)
+
+        else:
+
+            name = clean_name(item)
+
+            if not name:
+                continue
+
+            key = normalise_name(name)
+
+            if key in seen:
+                continue
+
+            seen.add(key)
+
+            results.append({"name": name})
+
+    return results
+
+
+# ============================================================
+# WEBSITE OVERRIDES AND CACHE
+# ============================================================
+
+def load_json_dict(path: Path | None) -> dict:
+    """Read a JSON object from disk (empty dict on any problem)."""
+
+    if not path or not path.exists():
+        return {}
 
     try:
-        from search.ddgs_search import find_official_domain
-        dom = find_official_domain(name)
-    except Exception:
-        dom = None
-    if dom:
-        site, ok = "https://" + dom.removeprefix("www."), homepage_matches(dom, name, fetch)
-        if ok is not False:
-            return site, "web search", ok
-        doubtful = (site, "web search", False)
 
-    wd = wikidata_lookup(name, fetch)
-    if wd and wd.get("website"):
-        ok = homepage_matches(domain_of(wd["website"]), name, fetch)
-        if ok is not False:
-            return wd["website"], "wikidata", ok
-        doubtful = doubtful or (wd["website"], "wikidata", False)
+        with open(path, "r", encoding="utf-8") as file:
+            data = json.load(file)
 
-    base = norm(name)
-    for tld in GUESS_TLDS:  # e.g. assessli.com, assessli.ai ... accepted only when the page title mentions the name
-        if homepage_matches(f"{base}.{tld}", name, fetch):
-            return f"https://{base}.{tld}", "guessed (title matches)", True
-    return doubtful or (None, "not found", None)
+        return data if isinstance(data, dict) else {}
+
+    except Exception as exc:
+
+        log(f"Could not read {path}: {exc}")
+
+        return {}
 
 
-# ------------------------------------------------------------------ batch run
-def run_batch(schema_path, out_path, logo_dir="logos", company_website=None, domains_file=None,
-              max_per_row=4, refresh=False, fetch: Fetcher = http_get, log=print, browser=True, debug=False) -> list[dict]:
-    schema_path, out_path, logo_dir = Path(schema_path), Path(out_path), Path(logo_dir)
-    ok, why = check_web(fetch) if fetch is http_get else (True, "")
-    if not ok:
-        raise RuntimeError(f"cannot fetch logos from the official websites: {why}")
-    schema = json.load(open(schema_path, encoding="utf-8"))
-    cache = logo_dir / ".cache"
-    if refresh:
-        shutil.rmtree(cache, ignore_errors=True)
-    logo_dir.mkdir(parents=True, exist_ok=True)
-    overrides = {}
-    if domains_file and Path(domains_file).exists():
-        overrides = {norm(k): v for k, v in json.load(open(domains_file, encoding="utf-8")).items()}
+def load_domain_overrides(path: Path | None) -> dict:
+    """
+    Read manually verified official website mappings.
 
-    # ---- collect the 13 slots
-    slots: list[dict] = []
-    name_c, name_k = _find(schema, NAME_KEYS)
-    site_c, site_k = _find(schema, SITE_KEYS)
-    own_name = (name_c or {}).get(name_k) or "Company"
-    own_site = company_website or (site_c or {}).get(site_k)
-    slots.append({"row": "company_logo", "label": "Company logo", "i": 0, "entry": {"name": own_name, "website": own_site}})
-    row_targets = {}
-    for row, keys in ROWS.items():
-        container, key = _find(schema, keys)
-        if container is None:
+    Example company_domains.json:
+
+    {
+        "Company A": "https://www.companya.com",
+        "Partner A": "https://www.partnera.com"
+    }
+    """
+
+    return load_json_dict(path)
+
+
+def get_override_website(name: str, overrides: dict) -> str | None:
+    """Find a manually supplied website for an organisation."""
+
+    target = normalise_name(name)
+
+    target_clean = normalise_name(strip_legal_suffix(name))
+
+    for key, value in overrides.items():
+
+        key_norm = normalise_name(key)
+
+        if key_norm not in (target, target_clean):
             continue
-        row_targets[row] = (container, key)
-        entries = split_entries(container[key])
-        if len(entries) > max_per_row:
-            log(f"note: {ROW_LABEL[row]} has {len(entries)} names, the template shows {max_per_row}; extras are ignored")
-        for i, e in enumerate(entries[:max_per_row]):
-            slots.append({"row": row, "label": ROW_LABEL[row], "i": i, "entry": e})
 
-    # ---- resolve websites (parallel; each distinct name once)
-    names = {s["entry"]["name"] for s in slots if not s["entry"].get("website") and not s["entry"].get("logo_url") and not s["entry"].get("logo_path")}
-    sites_file = cache / "websites.json"  # step 1 results are remembered, so a re-run uses the same websites
-    known = json.load(open(sites_file, encoding="utf-8")) if sites_file.exists() else {}
-    todo = sorted(n for n in names if norm(n) not in known)
-    with ThreadPoolExecutor(max_workers=3) as pool:
-        for n, r in zip(todo, pool.map(lambda n: resolve_website(n, fetch, overrides), todo)):
-            if r[0]:
-                known[norm(n)] = list(r)
-    cache.mkdir(parents=True, exist_ok=True)
-    json.dump(known, open(sites_file, "w", encoding="utf-8"), indent=1)
-    resolved = {n: (tuple(known[norm(n)]) if norm(n) in known else (None, "not found", None)) for n in names}
-    log("STEP 1 - official websites")
-    for n in sorted(names):
-        w, how, ver = resolved[n]
-        log(f"  {n:<24}{w or '-':<34}({how}{'' if ver is not False else ', CHECK: title does not mention the name'})")
-    log("STEP 2 - logos from those websites")
+        if isinstance(value, dict):
+            value = value.get("website") or value.get("url")
 
-    # ---- fetch logos
-    report, by_name = [], {}
-    for s in slots:
-        e = s["entry"]
-        how, verified = ("given in schema", None) if (e.get("website") or e.get("logo_url") or e.get("logo_path")) else (None, None)
-        if how is None:
-            e["website"], how, verified = resolved.get(e["name"], (None, "not found", None))
-        msgs: list[str] = []
-        def keep(m, msgs=msgs, who=e["name"]):
-            msgs.append(m)
-            if debug:
-                log(f"[{who}] {m}")
-        key = norm(e["name"])
-        if key in by_name:                       # same company in several rows: fetch once
-            png = by_name[key]
+        if isinstance(value, str):
+            return normalise_url(value)
+
+    return None
+
+
+def save_website_cache(path: Path, cache: dict) -> None:
+    """Persist discovered websites so reruns are consistent."""
+
+    try:
+
+        path.parent.mkdir(parents=True, exist_ok=True)
+
+        with open(path, "w", encoding="utf-8") as file:
+            json.dump(cache, file, indent=2, ensure_ascii=False)
+
+    except Exception as exc:
+
+        log(f"Could not save website cache: {exc}")
+
+
+# ============================================================
+# HOMEPAGE VALIDATION
+# ============================================================
+
+def homepage_matches(
+    name: str,
+    website: str,
+    fetch=http_get,
+    strict: bool = False
+) -> bool:
+    """
+    Check that a website really belongs to the named organisation.
+
+    Lenient mode (default):
+      - domain contains the name (or vice versa), OR
+      - name appears in page title / site name / meta description.
+
+    Strict mode (used for guessed domains):
+      - name must appear in the page title / site name / og:title.
+    """
+
+    company = normalise_name(strip_legal_suffix(name))
+
+    if not company:
+        return False
+
+    label = normalise_name(domain_of(website).split(".")[0])
+
+    if not strict:
+
+        if company in label:
+            return True
+
+        if len(label) >= 4 and label in company:
+            return True
+
+    html, _ = fetch_page(website, fetch)
+
+    if not html:
+        return False
+
+    try:
+
+        soup = BeautifulSoup(html, "html.parser")
+
+        parts = []
+
+        if soup.title:
+            parts.append(soup.title.get_text(" ", strip=True))
+
+        for key in ("og:site_name", "og:title", "application-name"):
+
+            meta = (
+                soup.find("meta", attrs={"property": key})
+                or soup.find("meta", attrs={"name": key})
+            )
+
+            if meta and meta.get("content"):
+                parts.append(meta["content"])
+
+        identity = normalise_name(" ".join(parts))
+
+        if company in identity:
+            return True
+
+        if not strict:
+
+            meta = soup.find("meta", attrs={"name": "description"})
+
+            if meta and company in normalise_name(
+                meta.get("content", "")
+            ):
+                return True
+
+        return False
+
+    except Exception:
+        return False
+
+
+# ============================================================
+# WEBSITE DISCOVERY SOURCES
+# ============================================================
+
+def wikidata_websites(name: str, fetch=http_get) -> list[dict]:
+    """
+    Look up official-website (P856) claims on Wikidata.
+
+    Returns candidates ranked best-first:
+        [{"website": ..., "exact": bool, "label": ...}, ...]
+
+    `exact` is True when the Wikidata label/alias equals the
+    organisation name - such matches are very reliable.
+    """
+
+    wanted = {
+        normalise_name(name),
+        normalise_name(strip_legal_suffix(name)),
+    }
+
+    queries = []
+
+    for query in (name, strip_legal_suffix(name)):
+        if query and query not in queries:
+            queries.append(query)
+
+    hits: list[dict] = []
+
+    seen_ids = set()
+
+    try:
+
+        for query in queries:
+
+            url = (
+                f"{WIKIDATA_API}?action=wbsearchentities"
+                f"&search={quote(query)}&language=en"
+                "&type=item&format=json&limit=7"
+            )
+
+            raw = fetch(url)
+
+            if not raw:
+                continue
+
+            for result in json.loads(raw).get("search", []):
+
+                entity_id = result.get("id")
+
+                if not entity_id or entity_id in seen_ids:
+                    continue
+
+                seen_ids.add(entity_id)
+
+                matched = (result.get("match") or {}).get("text", "")
+
+                hits.append({
+                    "id": entity_id,
+                    "label": result.get("label", ""),
+                    "exact": (
+                        normalise_name(matched) in wanted
+                        or normalise_name(result.get("label", ""))
+                        in wanted
+                    ),
+                })
+
+        if not hits:
+            return []
+
+        ids = "|".join(hit["id"] for hit in hits)
+
+        raw = fetch(
+            f"{WIKIDATA_API}?action=wbgetentities"
+            f"&ids={quote(ids)}&props=claims&format=json"
+        )
+
+        if not raw:
+            return []
+
+        entities = json.loads(raw).get("entities", {})
+
+    except Exception as exc:
+
+        log(f"  Wikidata lookup failed for {name}: {exc}")
+
+        return []
+
+    results = []
+
+    for hit in hits:
+
+        claims = (
+            entities.get(hit["id"], {})
+            .get("claims", {})
+            .get("P856", [])
+        )
+
+        # Preferred rank first, skip deprecated / ended claims.
+        claims = sorted(
+            claims,
+            key=lambda c: 0 if c.get("rank") == "preferred" else 1,
+        )
+
+        for claim in claims:
+
+            if claim.get("rank") == "deprecated":
+                continue
+
+            if "P582" in (claim.get("qualifiers") or {}):
+                continue   # website has an end date
+
+            value = (
+                claim.get("mainsnak", {})
+                .get("datavalue", {})
+                .get("value")
+            )
+
+            if isinstance(value, str) and value:
+
+                results.append({
+                    "website": normalise_url(value),
+                    "exact": hit["exact"],
+                    "label": hit["label"],
+                })
+
+                break
+
+    # Exact matches first, otherwise keep Wikidata's relevance order.
+    results.sort(key=lambda item: 0 if item["exact"] else 1)
+
+    return results
+
+
+def search_websites(name: str, fetch=http_get) -> list[str]:
+    """
+    Find candidate official websites with a web search.
+
+    Uses the DuckDuckGo HTML endpoint. Directories, social
+    networks and encyclopedias are filtered out; only the
+    homepage (scheme + host) of each hit is returned.
+    """
+
+    query = f"{strip_legal_suffix(name)} official website"
+
+    url = "https://html.duckduckgo.com/html/?q=" + quote(query)
+
+    time.sleep(SEARCH_DELAY_SECONDS)
+
+    raw = fetch(url)
+
+    if not raw:
+        return []
+
+    results: list[str] = []
+
+    try:
+
+        soup = BeautifulSoup(raw, "html.parser")
+
+        for anchor in soup.select("a.result__a, a.result-link"):
+
+            href = anchor.get("href", "")
+
+            if "uddg=" in href:
+
+                parsed = parse_qs(urlparse(href).query)
+
+                href = unquote((parsed.get("uddg") or [""])[0])
+
+            if not href.startswith(("http://", "https://")):
+                continue
+
+            if is_blocked_domain(href):
+                continue
+
+            home = site_root(href)
+
+            if home not in results:
+                results.append(home)
+
+            if len(results) >= 5:
+                break
+
+    except Exception as exc:
+
+        log(f"  Web search failed for {name}: {exc}")
+
+    return results
+
+
+def guess_websites(name: str) -> list[str]:
+    """Build likely homepage URLs from the organisation name."""
+
+    base = normalise_name(strip_legal_suffix(name))
+
+    if len(base) < 3:
+        return []
+
+    return [f"https://www.{base}{tld}" for tld in GUESS_TLDS]
+
+
+# ============================================================
+# RESOLVE OFFICIAL WEBSITE
+# ============================================================
+
+def resolve_website(
+    name: str,
+    supplied_website: str | None = None,
+    overrides: dict | None = None,
+    fetch=http_get,
+    website_cache: dict | None = None,
+    use_search: bool = True,
+    use_guess: bool = True,
+) -> tuple[str | None, str]:
+    """
+    Find the official website of an organisation.
+
+    Returns (website_or_None, source) where source is one of:
+        input_json | override | cache | wikidata | wikidata_verified |
+        web_search | guessed_verified | not_found
+
+    Priority:
+      1. Website supplied in the JSON
+      2. Manually verified company_domains.json entry
+      3. Previously discovered website (cache)
+      4. Wikidata official website (P856)
+      5. Web search, validated against the homepage
+      6. Guessed domain, strictly validated against the homepage
+    """
+
+    # 1. Website already present in the JSON.
+    website = normalise_url(supplied_website)
+
+    if website:
+        return website, "input_json"
+
+    # 2. Manual overrides.
+    website = get_override_website(name, overrides or {})
+
+    if website:
+        return website, "override"
+
+    # 3. Cache from an earlier run.
+    cache_key = normalise_name(strip_legal_suffix(name))
+
+    if website_cache is not None:
+
+        cached = website_cache.get(cache_key)
+
+        if isinstance(cached, dict) and cached.get("website"):
+            return cached["website"], "cache"
+
+    def remember(site: str, source: str) -> tuple[str, str]:
+
+        if website_cache is not None:
+            website_cache[cache_key] = {
+                "name": name,
+                "website": site,
+                "source": source,
+            }
+
+        return site, source
+
+    # 4. Wikidata.
+    for item in wikidata_websites(name, fetch=fetch):
+
+        site = item["website"]
+
+        if not site or is_blocked_domain(site):
+            continue
+
+        if item["exact"]:
+            return remember(site, "wikidata")
+
+        if homepage_matches(name, site, fetch=fetch):
+            return remember(site, "wikidata_verified")
+
+    # 5. Web search.
+    if use_search:
+
+        for site in search_websites(name, fetch=fetch):
+
+            if homepage_matches(name, site, fetch=fetch):
+                return remember(site, "web_search")
+
+    # 6. Domain guess (strict validation only).
+    if use_guess:
+
+        for site in guess_websites(name):
+
+            if homepage_matches(name, site, fetch=fetch, strict=True):
+                return remember(site, "guessed_verified")
+
+    return None, "not_found"
+
+
+# ============================================================
+# BUILD LOGO ENTRIES
+# ============================================================
+
+def _first_website(entry: dict) -> str | None:
+    """Return the first website-like value found in an entry."""
+
+    for key in WEBSITE_KEYS:
+
+        value = entry.get(key)
+
+        if isinstance(value, str) and value.strip():
+            return value
+
+    return None
+
+
+def build_logo_entries(
+    schema: dict,
+    max_per_row: int = 4
+) -> list[dict]:
+    """
+    Build the list of organisations to process.
+
+    Order: Company, GTM Partners, Key Customers, Competitors.
+    The order inside each category follows the input JSON.
+    """
+
+    entries = []
+
+    # --------------------------------------------------------
+    # 1. COMPANY
+    # --------------------------------------------------------
+
+    company_data = schema.get("company", {})
+
+    if not isinstance(company_data, dict):
+        company_data = {}
+
+    company_name = clean_name(
+        company_data.get("company_name") or schema.get("company_name")
+    )
+
+    if company_name:
+
+        entries.append({
+            "name": company_name,
+            "row": "company_logo",
+            "website": _first_website(company_data),
+            "logo_url": company_data.get("logo_url"),
+            "logo_path": company_data.get("logo_path"),
+            "original": {},
+        })
+
+    # --------------------------------------------------------
+    # 2. GTM PARTNERS, CUSTOMERS AND COMPETITORS
+    # --------------------------------------------------------
+
+    for row, keys in ROWS.items():
+
+        value = find_field(schema, keys)
+
+        category_entries = split_entries(value)
+
+        selected = category_entries[:max_per_row]
+
+        if len(category_entries) > max_per_row:
+
+            log(
+                f"{ROW_LABELS[row]}: only the first "
+                f"{max_per_row} entries will be processed."
+            )
+
+        for entry in selected:
+
+            entries.append({
+                "name": entry["name"],
+                "row": row,
+                "website": _first_website(entry),
+                "logo_url": entry.get("logo_url"),
+                "logo_path": entry.get("logo_path"),
+                "original": entry,
+            })
+
+    return entries
+
+
+# ============================================================
+# MAIN BATCH PROCESS
+# ============================================================
+
+def run_batch(
+    schema_path: Path,
+    out_path: Path,
+    logo_dir: Path,
+    company_website: str | None = None,
+    domains_file: Path | None = None,
+    max_per_row: int = 4,
+    refresh: bool = False,
+    use_search: bool = True,
+    use_guess: bool = True,
+    fetch=http_get,
+) -> None:
+    """
+    Extract logos for the company and related organisations.
+
+    Original JSON  : output/final one pager.json   (never modified)
+    Processed JSON : output/final one pager_with_logos.json
+    """
+
+    schema_path = schema_path.resolve()
+    out_path = out_path.resolve()
+    logo_dir = logo_dir.resolve()
+
+    # --------------------------------------------------------
+    # 1. Validate and load input JSON
+    # --------------------------------------------------------
+
+    if not schema_path.exists():
+        raise FileNotFoundError(f"Input JSON not found: {schema_path}")
+
+    with open(schema_path, "r", encoding="utf-8") as file:
+        schema = json.load(file)
+
+    if not isinstance(schema, dict):
+        raise ValueError("The input JSON must contain a JSON object.")
+
+    output_schema = json.loads(json.dumps(schema))
+
+    # --------------------------------------------------------
+    # 2. Create logo folders
+    # --------------------------------------------------------
+
+    logo_dir.mkdir(parents=True, exist_ok=True)
+
+    for folder in LOGO_SUBFOLDERS.values():
+        (logo_dir / folder).mkdir(parents=True, exist_ok=True)
+
+    cache_dir = logo_dir / ".cache"
+
+    cache_dir.mkdir(parents=True, exist_ok=True)
+
+    # --------------------------------------------------------
+    # 3. Website overrides and website cache
+    # --------------------------------------------------------
+
+    overrides = load_domain_overrides(domains_file)
+
+    website_cache_path = cache_dir / "websites.json"
+
+    website_cache = {} if refresh else load_json_dict(website_cache_path)
+
+    # --------------------------------------------------------
+    # 4. Build entries
+    # --------------------------------------------------------
+
+    entries = build_logo_entries(schema, max_per_row=max_per_row)
+
+    if not entries:
+
+        log("No company or related organisation names found.")
+
+        return
+
+    log("\nStarting website + logo extraction...")
+
+    log(f"Total organisations: {len(entries)}")
+
+    # --------------------------------------------------------
+    # 5. Prepare company JSON section
+    # --------------------------------------------------------
+
+    company_output = output_schema.setdefault("company", {})
+
+    if not isinstance(company_output, dict):
+        raise ValueError("The 'company' section must be a JSON object.")
+
+    for row in ROWS:
+        company_output[row] = []
+
+    unresolved: list[str] = []
+
+    missing_logo: list[str] = []
+
+    # --------------------------------------------------------
+    # 6. Process each organisation
+    # --------------------------------------------------------
+
+    for entry in entries:
+
+        name = entry["name"]
+
+        row = entry["row"]
+
+        log("\n" + "-" * 55)
+
+        log(f"[{ROW_LABELS[row]}] {name}")
+
+        # ----------------------------------------------------
+        # STEP 1: official website
+        # ----------------------------------------------------
+
+        supplied_website = entry.get("website")
+
+        if row == "company_logo" and company_website:
+            supplied_website = company_website
+
+        website, website_source = resolve_website(
+            name=name,
+            supplied_website=supplied_website,
+            overrides=overrides,
+            fetch=fetch,
+            website_cache=website_cache,
+            use_search=use_search,
+            use_guess=use_guess,
+        )
+
+        if website:
+            log(f"  Official website: {website}  [{website_source}]")
         else:
-            png = get_logo(e, cache, schema_path.parent, fetch=fetch, log=keep, browser=browser) if (e.get("website") or e.get("logo_url") or e.get("logo_path")) else None
-            by_name[key] = png
-        row = {"slot": f"{s['label']} #{s['i'] + 1}" if s["row"] != "company_logo" else s["label"], "name": e["name"],
-               "website": e.get("website"), "website_from": how, "website_verified": verified, "logo_file": None, "note": ""}
-        if png:
-            dest = logo_dir / f"{slug(e['name'])}.png"
-            shutil.copyfile(png, dest)
-            side = max(Image.open(dest).size)
-            e["logo_path"] = os.path.relpath(dest, out_path.parent).replace("\\", "/")
-            row["logo_file"] = str(dest)
-            src = next((m for m in msgs if m.startswith("logo for")), "")
-            row["note"] = ("LOW-RES - " if side < GOOD_SIDE else "") + (src.split(" from ", 1)[1] if " from " in src else "cached")
-            if "Wikimedia" in row["note"] or "not from the company site" in row["note"]:
-                row["note"] += " - check it is the right brand"
-            if verified is False:
-                row["note"] += "  | CHECK THE WEBSITE: its title does not mention the name"
-        else:
-            row["note"] = ("NO LOGO FOUND - the name will be written instead. " + ("Add the right site to company_domains.json or give logo_url." if not e.get("website") else "Run with --debug to see why each candidate was rejected, or give logo_url."))
-        report.append(row)
+            log("  Official website: NOT FOUND")
+            unresolved.append(name)
 
-    # ---- write the schema for fill_template.py: rows become [{name, website, logo_path}, ...]
-    out = json.loads(json.dumps(schema))
-    for row, (container, key) in row_targets.items():
-        mine = [s["entry"] for s in slots if s["row"] == row]
-        c2, k2 = _find(out, [key])
-        c2[k2] = mine
-    own = next(s["entry"] for s in slots if s["row"] == "company_logo")
-    target = _find(out, NAME_KEYS)[0] or out
-    target["company_logo"] = {k: v for k, v in own.items() if v}
-    if own.get("website") and not site_k:
-        target["website"] = own["website"]
+        # ----------------------------------------------------
+        # STEP 2: logo from the official website
+        # ----------------------------------------------------
+
+        cached_logo, logo_source = get_logo(
+            entry={
+                "name": name,
+                "website": website,
+                "logo_url": entry.get("logo_url"),
+                "logo_path": entry.get("logo_path"),
+            },
+            cache_dir=cache_dir,
+            base_dir=schema_path.parent,
+            fetch=fetch,
+            refresh=refresh,
+        )
+
+        final_logo_path = None
+
+        if cached_logo and cached_logo.exists():
+
+            category_folder = logo_dir / LOGO_SUBFOLDERS[row]
+
+            category_folder.mkdir(parents=True, exist_ok=True)
+
+            destination = category_folder / f"{slug(name)}.png"
+
+            if cached_logo.resolve() != destination.resolve():
+                shutil.copyfile(cached_logo, destination)
+
+            final_logo_path = Path(
+                os.path.relpath(destination, out_path.parent)
+            ).as_posix()
+
+            log(f"  Saved logo: {destination}")
+
+        else:
+
+            log(f"  Logo unavailable: {name}")
+
+            missing_logo.append(name)
+
+        # ----------------------------------------------------
+        # Processed JSON entry (original fields are preserved)
+        # ----------------------------------------------------
+
+        result_entry = dict(entry.get("original") or {})
+
+        result_entry.update({
+            "name": name,
+            "website": website,
+            "website_source": website_source,
+            "logo_path": final_logo_path,
+            "logo_source": logo_source,
+        })
+
+        result_entry.pop("logo_url", None)
+
+        if row == "company_logo":
+
+            company_output["company_logo"] = result_entry
+
+        else:
+
+            company_output[row].append(result_entry)
+
+    # --------------------------------------------------------
+    # 7. Save website cache and processed JSON
+    # --------------------------------------------------------
+
+    save_website_cache(website_cache_path, website_cache)
+
     out_path.parent.mkdir(parents=True, exist_ok=True)
-    json.dump(out, open(out_path, "w", encoding="utf-8"), indent=2, ensure_ascii=False)
 
-    log(f"\n{'SLOT':<22}{'NAME':<22}{'WEBSITE':<30}{'LOGO'}")
-    for r in report:
-        log(f"{r['slot']:<22}{r['name'][:20]:<22}{(r['website'] or '-')[:28]:<30}{'OK ' if r['logo_file'] else 'MISSING '}{r['note']}")
-    missing = sum(1 for r in report if not r["logo_file"])
-    log(f"\n{len(report) - missing}/{len(report)} logos fetched -> {logo_dir}/   schema with logos -> {out_path}")
-    return report
+    with open(out_path, "w", encoding="utf-8") as file:
+        json.dump(output_schema, file, indent=4, ensure_ascii=False)
 
+    # --------------------------------------------------------
+    # 8. Summary
+    # --------------------------------------------------------
+
+    log("\n" + "=" * 55)
+
+    log("LOGO EXTRACTION COMPLETED")
+
+    log("=" * 55)
+
+    company_logo = company_output.get("company_logo") or {}
+
+    log(
+        "Company logo: "
+        + ("Found" if company_logo.get("logo_path") else "Not found")
+    )
+
+    for row in ROWS:
+
+        items = company_output.get(row, [])
+
+        sites = sum(1 for item in items if item.get("website"))
+
+        logos = sum(1 for item in items if item.get("logo_path"))
+
+        log(
+            f"{ROW_LABELS[row]}: {sites}/{len(items)} websites, "
+            f"{logos}/{len(items)} logos"
+        )
+
+    if unresolved:
+
+        log(
+            "\nWebsite not found for: " + ", ".join(unresolved)
+        )
+
+        log(
+            "  -> add them to company_domains.json, e.g. "
+            '{"Name": "https://www.example.com"}'
+        )
+
+    if missing_logo:
+
+        log("\nLogo missing for: " + ", ".join(missing_logo))
+
+    log(f"\nLogo folder: {logo_dir}")
+
+    log(f"Output JSON: {out_path}")
+
+    log("=" * 55)
+
+
+# ============================================================
+# PROJECT PATH CONFIGURATION
+# ============================================================
+
+BASE_DIR = Path(__file__).resolve().parent.parent
+
+INPUT_JSON = BASE_DIR / "output" / "final one pager.json"
+
+OUTPUT_JSON = BASE_DIR / "output" / "final one pager_with_logos.json"
+
+LOGO_DIR = BASE_DIR / "logo_assets"
+
+DOMAINS_FILE = BASE_DIR / "company_domains.json"
+
+
+# ============================================================
+# MAIN FUNCTION
+# ============================================================
+
+def parse_args() -> argparse.Namespace:
+
+    parser = argparse.ArgumentParser(
+        description="Extract official websites and logos for the "
+                    "company, GTM partners, customers and competitors."
+    )
+
+    parser.add_argument("--input", default=str(INPUT_JSON))
+    parser.add_argument("--output", default=str(OUTPUT_JSON))
+    parser.add_argument("--logo-dir", default=str(LOGO_DIR))
+    parser.add_argument("--domains", default=str(DOMAINS_FILE))
+    parser.add_argument("--company-website", default=None)
+    parser.add_argument("--max-per-row", type=int, default=4)
+    parser.add_argument(
+        "--refresh", action="store_true",
+        help="Ignore cached websites and logos."
+    )
+    parser.add_argument(
+        "--no-search", action="store_true",
+        help="Disable web-search website discovery."
+    )
+    parser.add_argument(
+        "--no-guess", action="store_true",
+        help="Disable validated domain guessing."
+    )
+
+    return parser.parse_args()
+
+
+def main():
+
+    args = parse_args()
+
+    input_json = Path(args.input)
+
+    output_json = Path(args.output)
+
+    logo_dir = Path(args.logo_dir)
+
+    print("\n========================================")
+    print("       ONE-PAGER LOGO EXTRACTOR")
+    print("========================================\n")
+
+    if not input_json.exists():
+        raise FileNotFoundError(f"Input JSON not found: {input_json}")
+
+    logo_dir.mkdir(parents=True, exist_ok=True)
+
+    run_batch(
+        schema_path=input_json,
+        out_path=output_json,
+        logo_dir=logo_dir,
+        company_website=args.company_website,
+        domains_file=Path(args.domains),
+        max_per_row=args.max_per_row,
+        refresh=args.refresh,
+        use_search=not args.no_search,
+        use_guess=not args.no_guess,
+    )
+
+    print(f"\nInput JSON : {input_json}")
+    print(f"Output JSON: {output_json}")
+    print(f"Logo folder: {logo_dir}")
+
+
+# ============================================================
+# ENTRY POINT
+# ============================================================
 
 if __name__ == "__main__":
-    import argparse
-
-    ap = argparse.ArgumentParser(description="Fetch logos from the official company websites")
-    ap.add_argument("--schema", help="final schema json -> batch mode (all 13 logo places)")
-    ap.add_argument("--out", help="batch mode: schema json to write (default <schema>_with_logos.json)")
-    ap.add_argument("--logo-dir", default="logos")
-    ap.add_argument("--company-website", help="official website of the profiled company if it is not in the schema")
-    ap.add_argument("--domains", default="company_domains.json", help='optional {"Company name": "https://official-site"} overrides')
-    ap.add_argument("--max-per-row", type=int, default=4, help="logo slots per row in the template")
-    ap.add_argument("--refresh", action="store_true", help="ignore cached logos and fetch again")
-    ap.add_argument("--debug", action="store_true", help="print every candidate image and why it was taken or rejected")
-    ap.add_argument("--browser", action="store_true", help="read the page after JavaScript ran (needs crawl4ai) for sites that build the header in the browser")
-    ap.add_argument("--name", default="")
-    ap.add_argument("--website", default="")
-    ap.add_argument("--logo-url", default="")
-    ap.add_argument("--out-dir", default=".logo_cache")
-    a = ap.parse_args()
-    if a.schema:
-        out = a.out or str(Path(a.schema).with_name(Path(a.schema).stem + "_with_logos.json"))
-        rep = run_batch(a.schema, out, a.logo_dir, a.company_website, a.domains, a.max_per_row, a.refresh, browser=a.browser, debug=a.debug)
-        sys.exit(0 if all(r["logo_file"] for r in rep) else 1)
-    show = print if a.debug else (lambda m: print(m) if not m.startswith("  ") else None)
-    print(get_logo({"name": a.name, "website": a.website, "logo_url": a.logo_url}, a.out_dir, log=show, browser=a.browser))
+    main()
