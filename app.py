@@ -18,6 +18,7 @@ import streamlit as st
 from PIL import Image, ImageDraw, ImageFont
 from pptx import Presentation
 
+from merge_schemas import merge_to
 from pipeline_auto import build_schema
 from rendering import fill_template as ft
 from rendering.logo_extractor import check_web, http_get, slug
@@ -143,23 +144,38 @@ query = st.text_input("Company name", placeholder="e.g. Assessli", key="query")
 product = st.text_input("Product name (optional)", key="product")
 qfile = st.file_uploader("Questionnaire (optional)", type=["pdf", "docx", "pptx", "txt", "md", "json"], key="qfile")
 rerun = st.checkbox("Re-run research even if a finished schema exists", False, key="rerun")
-with st.expander("Advanced: use a ready-made final schema json instead"):
-    up = st.file_uploader("final_one_pager.json", type="json", key="upload")
+with st.expander("Advanced: use ready-made schema json file(s) instead (several files are merged)"):
+    ups = st.file_uploader("schema json file(s) - with several files the FIRST one has the highest priority; "
+                           "the others only fill its empty fields", type="json", accept_multiple_files=True, key="upload")
 
-if st.button("Generate one-pager", type="primary", disabled=not ((query or up) and template), key="go"):
+if st.button("Generate one-pager", type="primary", disabled=not ((query or ups) and template), key="go"):
     with st.status("Working ...", expanded=True) as status:
         try:
             if fetch_web:
                 ok, why = check_web()
                 if not ok:
                     raise RuntimeError(f"Cannot reach the web, so official logos cannot be fetched: {why}")
-            if up is not None:
+            conflicts = []
+            if ups:
                 (OUT / "uploads").mkdir(parents=True, exist_ok=True)
-                schema_path = OUT / "uploads" / up.name
-                schema_path.write_bytes(up.getvalue())
+                paths = []
+                for f in ups:
+                    pth = OUT / "uploads" / f.name
+                    pth.write_bytes(f.getvalue())
+                    paths.append(pth)
+                if len(paths) == 1:
+                    schema_path = paths[0]
+                else:
+                    status.write(f"Merging {len(paths)} schema files (priority = upload order) ...")
+                    name = company_name_of(paths[0]) or paths[0].stem
+                    schema_path, conflicts, empty = merge_to(paths, OUT / "merged" / f"{slug(name)}.json")
+                    status.write(f"Merged -> {schema_path}; still empty: {', '.join(empty) or '-'}")
+                    for key, kept, other, fname in conflicts:
+                        status.write(f"  conflict {key}: kept '{kept}', ignored '{other}' ({fname})")
             else:
                 schema_path = build_schema(query, product, qfile, OUT, status.write, force=rerun)
             st.session_state["result"] = generate(schema_path, template, website, fetch_web, attempts, status)
+            st.session_state["result"]["conflicts"] = conflicts
             status.update(label="Done", state="complete")
         except Exception as e:  # show the problem instead of a stack trace
             status.update(label=f"Failed: {e}", state="error")
@@ -199,6 +215,9 @@ if r:
                     st.error("no logo")
                 st.caption(f"**{row['slot']}**  \n{row['name']}  \n{row['website'] or '-'} ({row['website_from']})  \n{row['note']}")
     with t_data:
+        if r.get("conflicts"):
+            st.warning("Merge conflicts (the first file's value was kept) - reorder the files or edit the merged json to change this")
+            st.dataframe([{"field": k, "kept": kept, "ignored": other, "from": f} for k, kept, other, f in r["conflicts"]], hide_index=True)
         st.write("Values after the field rules (funding / revenue value only, models names only, descriptions fitted):")
         st.json(r["schema"], expanded=False)
         notes = r["res"]["notes"] + r["res"]["report"].warnings
