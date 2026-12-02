@@ -113,13 +113,14 @@ def template_fields(mapping: dict) -> list[str]:
     return keys
 
 
-def field_rows(data: dict, mapping: dict) -> list[dict]:
+def field_rows(data: dict, mapping: dict, origin: dict | None = None) -> list[dict]:
     rows = []
     for k in template_fields(mapping):
         v = get_path(data, k)
         if isinstance(v, (list, dict)):  # partner / customer / competitor rows are reviewed as logos
             continue
-        rows.append({"field": k, "value": v or "", "status": "✅" if v else "❌ empty (N/A on the slide)"})
+        rows.append({"field": k, "value": v or "", "source": (origin or {}).get(k, "") if v else "",
+                     "status": "✅" if v else "❌ empty (N/A on the slide)"})
     return rows
 
 
@@ -157,7 +158,7 @@ def save_fixes(work: Path, fixes: dict):
 
 
 # ====================================================================== research workflow (name + questionnaire -> final json)
-DERIVED = ("_clean", "_with_logos", "_final")
+DERIVED = ("_clean", "_with_logos", "_final", ".sources")
 
 
 def _norm(s) -> str:
@@ -190,13 +191,97 @@ def find_saved(company: str, out_root: Path) -> list[tuple[str, dict]]:
 
 
 def questionnaire_text_of(qfile) -> str:
+    """Text of an uploaded questionnaire: pdf / docx / pptx via the project reader, txt / md / json as is."""
     if qfile is None:
         return ""
     if Path(qfile.name).suffix.lower() in (".pdf", ".docx", ".pptx"):
         from document_processing.questionnaire_reader import read_questionnaire
-        res = read_questionnaire(qfile)
-        return res["extracted_text"] if isinstance(res, dict) else (res or "")
+        res = read_questionnaire(qfile)  # {"file_name", "file_type", "extracted_text"}
+        return (res.get("extracted_text") if isinstance(res, dict) else res) or ""
     return qfile.getvalue().decode("utf-8", "ignore")
+
+
+# label (lower case, no colon) -> schema key. "@" = Training / Inference column pair (see parse_questionnaire_pairs)
+QUESTION_LABELS = {
+    "product name": "product.product_name", "solution name": "product.product_name",
+    "product description": "product.description", "product overview": "product.description",
+    "vertical market": "product.vertical_market", "vertical": "product.vertical_market", "target market": "product.vertical_market",
+    "route to market": "product.route_to_market", "go to market": "product.route_to_market", "go-to-market": "product.route_to_market",
+    "current ai framework": "product.ai_framework", "ai framework": "product.ai_framework",
+    "current serving framework": "product.serving_framework", "serving framework": "product.serving_framework",
+    "current ai software stack": "product.additional_ai_software_stack", "ai software stack": "product.additional_ai_software_stack",
+    "additional ai software stack": "product.additional_ai_software_stack", "software stack": "product.additional_ai_software_stack",
+    "model/s": "product.models", "models": "product.models", "model": "product.models", "model/s used": "product.models",
+    "current inference hardware": "product.inference_hardware", "inference hardware": "product.inference_hardware",
+    "current training hardware": "product.training_hardware", "training hardware": "product.training_hardware",
+    "deployment type": "@product.deployment_type", "hardware": "@product.hardware", "current hardware": "@product.hardware",
+    "headquarters": "company.headquarters", "hq": "company.headquarters", "employee count": "company.employee_count",
+    "employees": "company.employee_count", "funding": "company.funding", "revenue": "company.revenue",
+    "company overview": "company.overview", "company description": "company.overview", "about the company": "company.overview",
+    "main competitors": "company.competitors", "competitors": "company.competitors", "key customers": "company.key_customers",
+    "gtm partners": "company.gtm_partners", "partners": "company.gtm_partners",
+}
+NULL_WORDS = {"", "na", "n/a", "none", "null", "nil", "-", "--", "tbd", "not applicable", "not available", "unknown"}
+
+
+def _label_key(cell: str):
+    k = re.sub(r"\s+", " ", cell.strip().rstrip(":").strip().lower())
+    return QUESTION_LABELS.get(k)
+
+
+def _real(v: str):
+    v = (v or "").strip()
+    return None if v.lower().strip(" .") in NULL_WORDS else v
+
+
+def parse_questionnaire_pairs(text: str) -> dict:
+    """Read the questionnaire's own 'Label: | value' table cells and 'Label: value' lines word for word - no LLM, no guessing.
+    A table with 'Training' / 'Inference' columns gives training_hardware, inference_hardware and deployment_type (inference column).
+    -> {"product.models": "Yolo26", ...}; only labels listed in QUESTION_LABELS, 'NA' answers skipped."""
+    out, cols = {}, None
+    for line in (text or "").splitlines():
+        if " | " in line or line.strip().startswith("|"):
+            cells = [c.strip() for c in line.split(" | ")]
+            low = [c.lower() for c in cells]
+            if "training" in low and "inference" in low:  # header row of a Training / Inference table
+                cols = (low.index("training"), low.index("inference"))
+                continue
+            for i, c in enumerate(cells):
+                key = _label_key(c) if c else None
+                if not key:
+                    continue
+                if key.startswith("@"):
+                    if cols and len(cells) > max(cols):
+                        tr, inf = _real(cells[cols[0]]), _real(cells[cols[1]])
+                    else:  # no column header: first / last value after the label
+                        vals = [_real(v) for v in cells[i + 1:] if _label_key(v) is None]
+                        vals = [v for v in vals if v]
+                        tr, inf = (None, vals[-1] if vals else None)
+                    if key == "@product.hardware":
+                        for k2, v2 in (("product.training_hardware", tr), ("product.inference_hardware", inf)):
+                            if v2:
+                                out.setdefault(k2, v2)
+                    elif (inf or tr):
+                        out.setdefault(key[1:], inf or tr)
+                else:
+                    nxt = next((v for v in cells[i + 1:i + 2] if v and not _label_key(v)), None)
+                    if _real(nxt):
+                        out.setdefault(key, _real(nxt))
+        else:
+            m = re.match(r"^\s*[-*\u2022]?\s*([A-Za-z][A-Za-z /&'()\-]{1,40}?)\s*:\s*(\S.*)$", line)
+            key = _label_key(m.group(1)) if m else None
+            if key and not key.startswith("@") and _real(m.group(2)):
+                out.setdefault(key, _real(m.group(2)))
+    return out
+
+
+def questionnaire_pairs_as_schema(pairs: dict) -> dict:
+    d = {"company": {}, "product": {}}
+    for k, v in pairs.items():
+        sec, f = k.split(".", 1)
+        d[sec][f] = v
+    return d
+
 
 def run_search_and_extract(company: str, product: str, questionnaire_text: str, log, saved=()) -> dict:
     # imported here so the UI starts even before the heavy dependencies are needed
@@ -223,9 +308,12 @@ def run_search_and_extract(company: str, product: str, questionnaire_text: str, 
 
     sources = []
     if questionnaire_text.strip():
-        log("1. Extracting the questionnaire ...")
+        pairs = parse_questionnaire_pairs(questionnaire_text)
+        log(f"1. Questionnaire: {len(pairs)} labelled answers read word for word ({', '.join(sorted(pairs))})")
+        sources.append(("questionnaire", questionnaire_pairs_as_schema(pairs)))
+        log("   LLM is reading the rest of the questionnaire ...")
         q = extract_from_questionnaire(questionnaire_text, company, product or "")
-        sources.append(("questionnaire", q.model_dump() if hasattr(q, "model_dump") else q))
+        sources.append(("questionnaire (LLM)", q.model_dump() if hasattr(q, "model_dump") else q))
     sources += [(f"saved: {n}", d) for n, d in saved]
     if saved:
         log(f"2. Using what is already known about {company}: {', '.join(n for n, _ in saved)}")
@@ -233,6 +321,14 @@ def run_search_and_extract(company: str, product: str, questionnaire_text: str, 
     base, conflicts = merge_dicts(sources)  # questionnaire first, then saved data
     base = {sec: {k: base.get(sec, {}).get(k) for k in defs[sec]} for sec in defs}  # only real schema fields
     base["company"]["company_name"] = base["company"]["company_name"] or company
+    if product and not base["product"].get("product_name"):
+        base["product"]["product_name"] = product
+    origin = {}  # field -> where its value came from (shown in the review table)
+    for label, d in sources:
+        for sec in ("company", "product"):
+            for k, v in (_normalize_schema(d).get(sec) or {}).items():
+                if v not in EMPTY and f"{sec}.{k}" not in origin and base[sec].get(k) not in EMPTY:
+                    origin[f"{sec}.{k}"] = label
 
     missing = detect_missing_fields(base)
     n_missing = len(missing["all_missing_fields"])
@@ -272,14 +368,20 @@ def run_search_and_extract(company: str, product: str, questionnaire_text: str, 
                            "See the status lines above to find which step produced 0.")
     if domain and not final["company"].get("website"):
         final["company"]["website"] = "https://" + domain  # logos are fetched from this official site
-    return final
+    for sec in ("company", "product"):
+        for k, v in final[sec].items():
+            if v not in EMPTY and f"{sec}.{k}" not in origin:
+                origin[f"{sec}.{k}"] = "web"
+    return final, origin
 
 
 def build_schema(company: str, product: str, qfile, out_root, log, force: bool = False) -> Path:
     """force = ignore everything saved from earlier runs (research from scratch)."""
     out_root = Path(out_root)
     saved = [] if force else find_saved(company, out_root)
-    data = run_search_and_extract(company, product, questionnaire_text_of(qfile), log, saved)
+    data, origin = run_search_and_extract(company, product, questionnaire_text_of(qfile), log, saved)
+    (out_root / "auto").mkdir(parents=True, exist_ok=True)
+    json.dump(origin, open(out_root / "auto" / f"{_norm(company)}.sources.json", "w", encoding="utf-8"), indent=1)
     p = out_root / "auto" / f"{_norm(company)}.json"
     p.parent.mkdir(parents=True, exist_ok=True)
     p.write_text(json.dumps(data, indent=2, ensure_ascii=False), encoding="utf-8")
@@ -303,6 +405,12 @@ def rules_for_sections() -> dict:
             rules[full] = base[flat]
     for row in ("gtm_partners", "key_customers", "competitors"):
         rules[f"company.{row}[*].name"] = base["gtm_partners[*].name"]
+    # a short but real description (e.g. "Aicuda application solution oriented analytic platform.") must still be shown,
+    # not replaced by N/A because it is under the default 60 characters
+    import dataclasses
+    for key in ("company.overview", "product.description"):
+        if key in rules:
+            rules[key] = dataclasses.replace(rules[key], min_len=10)
     return rules
 
 
