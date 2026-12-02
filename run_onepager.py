@@ -190,14 +190,13 @@ def find_saved(company: str, out_root: Path) -> list[tuple[str, dict]]:
 
 
 def questionnaire_text_of(qfile) -> str:
-    """Text of an uploaded questionnaire: pdf / docx / pptx via the project reader, txt / md / json as is."""
     if qfile is None:
         return ""
     if Path(qfile.name).suffix.lower() in (".pdf", ".docx", ".pptx"):
         from document_processing.questionnaire_reader import read_questionnaire
-        return read_questionnaire(qfile) or ""
+        res = read_questionnaire(qfile)
+        return res["extracted_text"] if isinstance(res, dict) else (res or "")
     return qfile.getvalue().decode("utf-8", "ignore")
-
 
 def run_search_and_extract(company: str, product: str, questionnaire_text: str, log, saved=()) -> dict:
     # imported here so the UI starts even before the heavy dependencies are needed
