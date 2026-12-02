@@ -138,7 +138,8 @@ with st.sidebar:
     ignore_saved = st.checkbox("Ignore data saved from earlier runs", False, key="ignore_saved")
 
 company = st.text_input("Company name", placeholder="e.g. Assessli", key="company")
-product = st.text_input("Product name (optional)", key="product")
+product = st.text_input("Product name (optional)", key="product",
+                        help="Shown in the blue box. If the questionnaire has no product name, type it here.")
 qfile = st.file_uploader("Questionnaire (optional)", type=["pdf", "docx", "pptx", "txt", "md", "json"], key="qfile")
 
 if st.button("Generate one-pager", type="primary", disabled=not (company and template), key="go"):
@@ -166,7 +167,11 @@ prep, r = st.session_state.get("prep"), st.session_state.get("result")
 if prep and r:
     s = summarize(r["checks"])
     flags = [logo_flag(x) for x in prep["logos"]]
-    rows = field_rows(r["schema"], prep["mapping"])
+    try:
+        origin = json.load(open(prep["schema_path"].with_suffix(".sources.json"), encoding="utf-8"))
+    except Exception:
+        origin = {}
+    rows = field_rows(r["schema"], prep["mapping"], origin)
     n_empty, n_logo = sum(1 for x in rows if not x["value"]), sum(1 for f in flags if f[0] != "ok")
     c1, c2, c3, c4 = st.columns(4)
     c1.metric("Company", prep["name"])
@@ -186,7 +191,7 @@ if prep and r:
             st.caption("Approximate preview (install LibreOffice and poppler for the exact one). Open the .pptx for the real result.")
     with t_rev:
         st.markdown("**Fields** - edit any value, then rebuild")
-        edited = st.data_editor(rows, hide_index=True, disabled=["field", "status"], use_container_width=True,
+        edited = st.data_editor(rows, hide_index=True, disabled=["field", "source", "status"], use_container_width=True,
                                 key=f"fields_{st.session_state.get('ver', 0)}")
         edited = list(edited) if isinstance(edited, list) else edited.to_dict("records")
         st.markdown("**Logos** - fix a website, paste a logo URL or upload the logo")
