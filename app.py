@@ -3,8 +3,9 @@ app.py - Streamlit UI for the one-pager project.
 
 uv run streamlit run app.py
 
-Type a company name (optionally add a questionnaire) -> research + extraction run in the backend ->
-logos are fetched from the OFFICIAL websites -> template filled -> validated -> preview + download.
+1. Prepare: research / merge -> field rules -> logos from the OFFICIAL websites.
+2. Review: check every field and every logo (fix a website, paste a logo URL or upload a logo).
+3. Build: fill the template -> validate -> preview + download.
 """
 from __future__ import annotations
 
@@ -23,7 +24,8 @@ from pipeline_auto import build_schema
 from rendering import fill_template as ft
 from rendering.logo_extractor import check_web, http_get, slug
 from rendering.validate_output import summarize, validate_onepager
-from run_onepager import init_map, render_png, run_pipeline
+import review
+from run_onepager import build_pipeline, init_map, prepare_pipeline, render_png
 
 ROOT = Path(__file__).resolve().parent
 OUT = ROOT / "output"
@@ -98,28 +100,20 @@ def draw_preview(pptx: Path, width: int = 1300) -> Image.Image:
     return img
 
 
-# ------------------------------------------------------------------ generate + validate in a loop
-def generate(schema_path: Path, template: Path, website: str, fetch_web: bool, attempts: int, status):
+# ------------------------------------------------------------------ step 1: prepare
+def prepare(schema_path: Path, template: Path, website: str, fetch_web: bool, fixes: dict, status):
     name = company_name_of(schema_path) or schema_path.stem
     out_pptx = OUT / "onepagers" / slug(name) / f"{slug(name)}.pptx"
     map_file = template.with_suffix(".map.json")
-    if not map_file.exists():  # without a map nothing is placed in the template -> blank one-pager
+    if not map_file.exists():  # without a map nothing is placed in the template
         status.write("No template map yet - creating it automatically ...")
         init_map(template)
     mapping = json.load(open(map_file, encoding="utf-8"))
-    fetch = http_get if fetch_web else _offline
-    for attempt in range(1, attempts + 1):
-        status.write(f"Attempt {attempt}/{attempts}: fetching logos from the official websites and filling the template ...")
-        res = run_pipeline(schema_path, template, out_pptx, mapping=mapping, company_website=website or None,
-                           refresh_logos=attempt > 1, fetch=fetch, log=lambda m: None)
-        schema = json.load(open(out_pptx.parent / f"{out_pptx.stem}_with_logos.json", encoding="utf-8"))
-        checks = validate_onepager(out_pptx, schema, mapping)
-        s = summarize(checks)
-        missing = [r["slot"] for r in res["logos"] if not r["logo_file"]]
-        status.write(f"  validation: {s['PASS']} passed, {s['WARN']} warnings, {s['FAIL']} failed; logos missing: {len(missing)}")
-        if s["ok"] and not missing:
-            break
-    return {"res": res, "checks": checks, "attempts": attempt, "pptx": out_pptx, "schema": schema, "name": name, "missing": missing}
+    status.write("Applying the field rules and fetching logos from the official websites ...")
+    prep = prepare_pipeline(schema_path, template, out_pptx, mapping=mapping, company_website=website or None,
+                            fetch=http_get if fetch_web else _offline, fixes=fixes,
+                            log=lambda m: status.write(m) if m.startswith("STEP") else None)
+    return {**prep, "name": name, "schema_path": schema_path, "work": out_pptx.parent}
 
 
 # ------------------------------------------------------------------ page
@@ -131,25 +125,25 @@ with st.sidebar:
     template = st.selectbox("Template", templates, format_func=lambda p: p.name, key="template") if templates else None
     if template is None:
         st.error("No template in templates/. Run: uv run python -m rendering.make_template")
-    elif template.with_suffix(".map.json").exists():
-        st.success("Template map found")
-    else:
-        st.info("Template map will be created automatically on the first run.")
     website = st.text_input("Company website (optional)", placeholder="https://www.company.com", key="website")
     fetch_web = st.checkbox("Fetch logos from the official websites", True, key="fetch_web")
-    attempts = st.slider("Max attempts (retry when validation fails)", 1, 3, 2, key="attempts")
 
-st.subheader("What should the one-pager be about?")
-query = st.text_input("Company name", placeholder="e.g. Assessli", key="query")
-product = st.text_input("Product name (optional)", key="product")
-qfile = st.file_uploader("Questionnaire (optional)", type=["pdf", "docx", "pptx", "txt", "md", "json"], key="qfile")
-rerun = st.checkbox("Re-run research even if a finished schema exists", False, key="rerun")
-with st.expander("Advanced: use ready-made schema json file(s) instead (several files are merged)"):
-    ups = st.file_uploader("schema json file(s) - with several files the FIRST one has the highest priority; "
-                           "the others only fill its empty fields", type="json", accept_multiple_files=True, key="upload")
+st.subheader("1. Source of the data")
+mode = st.radio("Where does the data come from?", ["Research a company on the web", "Use ready-made schema json file(s)"], key="mode")
+query, product, qfile, rerun, ups = "", "", None, False, []
+if mode.startswith("Research"):
+    query = st.text_input("Company name", placeholder="e.g. Assessli", key="query")
+    product = st.text_input("Product name (optional)", key="product")
+    qfile = st.file_uploader("Questionnaire (optional)", type=["pdf", "docx", "pptx", "txt", "md", "json"], key="qfile")
+    rerun = st.checkbox("Re-run research even if a finished schema exists", False, key="rerun")
+else:
+    ups = st.file_uploader("Schema json file(s). With several files they are merged: the FIRST file has the highest priority, "
+                           "the others only fill its empty fields.", type="json", accept_multiple_files=True, key="upload")
 
-if st.button("Generate one-pager", type="primary", disabled=not ((query or ups) and template), key="go"):
-    with st.status("Working ...", expanded=True) as status:
+if st.button("Prepare and review", type="primary", disabled=not ((query if mode.startswith("Research") else ups) and template), key="go"):
+    for k in ("prep", "result"):
+        st.session_state.pop(k, None)
+    with st.status("Preparing ...", expanded=True) as status:
         try:
             if fetch_web:
                 ok, why = check_web()
@@ -170,15 +164,90 @@ if st.button("Generate one-pager", type="primary", disabled=not ((query or ups) 
                     name = company_name_of(paths[0]) or paths[0].stem
                     schema_path, conflicts, empty = merge_to(paths, OUT / "merged" / f"{slug(name)}.json")
                     status.write(f"Merged -> {schema_path}; still empty: {', '.join(empty) or '-'}")
-                    for key, kept, other, fname in conflicts:
-                        status.write(f"  conflict {key}: kept '{kept}', ignored '{other}' ({fname})")
             else:
                 schema_path = build_schema(query, product, qfile, OUT, status.write, force=rerun)
-            st.session_state["result"] = generate(schema_path, template, website, fetch_web, attempts, status)
-            st.session_state["result"]["conflicts"] = conflicts
-            status.update(label="Done", state="complete")
+            work = OUT / "onepagers" / slug(company_name_of(schema_path) or schema_path.stem)
+            work.mkdir(parents=True, exist_ok=True)
+            prep = prepare(schema_path, template, website, fetch_web, review.load_fixes(work), status)
+            prep["conflicts"] = conflicts
+            st.session_state["prep"] = prep
+            status.update(label="Ready for review", state="complete")
         except Exception as e:  # show the problem instead of a stack trace
             status.update(label=f"Failed: {e}", state="error")
+
+prep = st.session_state.get("prep")
+if prep:
+    st.subheader(f"2. Review - {prep['name']}")
+    data = json.load(open(prep["with_logos"], encoding="utf-8"))
+    rows = review.field_rows(data, prep["mapping"])
+    flags = [review.logo_flag(r) for r in prep["logos"]]
+    n_empty = sum(1 for r in rows if not r["value"])
+    n_logo = sum(1 for f in flags if f[0] != "ok")
+    (st.success if not (n_empty or n_logo) else st.warning)(f"{n_empty} empty field(s), {n_logo} logo(s) to check. "
+                                                            "Fix them below or accept them, then build.")
+    if prep.get("conflicts"):
+        with st.expander(f"{len(prep['conflicts'])} merge conflict(s) - the first file's value was kept"):
+            st.dataframe([{"field": k, "kept": kept, "ignored": other, "from": f} for k, kept, other, f in prep["conflicts"]], hide_index=True)
+
+    st.markdown("**Fields** - edit any value; this is exactly what goes on the slide")
+    edited = st.data_editor(rows, hide_index=True, disabled=["field", "status"], use_container_width=True, key="fields_editor")
+    edited = list(edited) if isinstance(edited, list) else edited.to_dict("records")
+
+    st.markdown("**Logos** - each one comes from the website shown; fix the website, paste a logo URL or upload the logo")
+    fx_new, shown = {}, set()
+    cols = st.columns(4)
+    for i, (row, (level, why)) in enumerate(zip(prep["logos"], flags)):
+        with cols[i % 4]:
+            if row["logo_file"]:
+                st.image(row["logo_file"], width=150)
+            else:
+                st.error("no logo")
+            st.caption(f"{ {'ok': '✅', 'warn': '⚠️', 'missing': '❌'}[level] } **{row['slot']}**  \n{row['name']}  \n{why}")
+            if row["name"] in shown:
+                continue
+            shown.add(row["name"])
+            with st.expander("Fix", expanded=level != "ok"):
+                site = st.text_input("Official website", row["website"] or "", key=f"site_{i}")
+                url = st.text_input("Direct logo image URL", "", key=f"url_{i}")
+                up = st.file_uploader("or upload the logo", type=["png", "jpg", "jpeg", "webp", "svg"], key=f"up_{i}")
+                fx = {}
+                if site and site != (row["website"] or ""):
+                    fx["website"] = site
+                if url:
+                    fx["logo_url"] = url
+                if up is not None and not up.name.lower().endswith(".svg"):
+                    fx["logo_path"] = review.save_manual_logo(prep["work"], row["name"], up.getvalue())
+                if fx:
+                    fx_new[row["name"]] = fx
+    if st.button("Apply logo fixes and fetch again", disabled=not fx_new, key="refix"):
+        fixes = review.load_fixes(prep["work"])
+        for k, v in fx_new.items():
+            fixes[k] = {**fixes.get(k, {}), **v}
+        review.save_fixes(prep["work"], fixes)
+        with st.status("Fetching the corrected logos ...", expanded=True) as status:
+            try:
+                keep = prep.get("conflicts", [])
+                prep = prepare(prep["schema_path"], template, website, fetch_web, fixes, status)
+                prep["conflicts"] = keep
+                st.session_state["prep"] = prep
+                status.update(label="Updated", state="complete")
+            except Exception as e:
+                status.update(label=f"Failed: {e}", state="error")
+        st.rerun()
+
+    st.subheader("3. Build")
+    ok_box = st.checkbox("I have checked the fields and the logos", key="reviewed")
+    if st.button("Build the one-pager", type="primary", disabled=not ok_box, key="build"):
+        with st.spinner("Filling the template and validating ..."):
+            for r in edited:
+                review.set_path(data, r["field"], r["value"])
+            json.dump(data, open(prep["with_logos"], "w", encoding="utf-8"), indent=2, ensure_ascii=False)
+            built = build_pipeline(prep["with_logos"], template, prep["out_pptx"], mapping=prep["mapping"])
+            checks = validate_onepager(prep["out_pptx"], data, prep["mapping"])
+            st.session_state["result"] = {
+                "res": {"logos": prep["logos"], "notes": prep["notes"], "report": built["report"]}, "checks": checks,
+                "pptx": prep["out_pptx"], "schema": data, "name": prep["name"], "conflicts": prep.get("conflicts", []),
+                "missing": [r["slot"] for r in prep["logos"] if not r["logo_file"]], "attempts": 1}
 
 r = st.session_state.get("result")
 if r:
@@ -188,10 +257,9 @@ if r:
     c2.metric("✅ Passed", s["PASS"])
     c3.metric("⚠️ Warnings", s["WARN"])
     c4.metric("❌ Failed", s["FAIL"])
-    (st.success if s["ok"] else st.error)(f"{'Validation passed' if s['ok'] else 'Validation FAILED'} after {r['attempts']} attempt(s)")
+    (st.success if s["ok"] else st.error)("Validation passed" if s["ok"] else "Validation FAILED")
     if r["missing"]:
-        st.warning("No official logo found for: " + ", ".join(r["missing"]) + ". The name is written there. "
-                   "Give the official site in company_domains.json and run again.")
+        st.warning("No logo for: " + ", ".join(r["missing"]) + ". The name is written there.")
 
     t_prev, t_val, t_logo, t_data, t_dl = st.tabs(["Preview", "Validation", "Logos", "Data", "Download"])
     with t_prev:
@@ -203,26 +271,17 @@ if r:
             st.caption("Approximate preview (install LibreOffice and poppler for the exact one). Open the .pptx for the real result.")
     with t_val:
         group = st.multiselect("Show", ["PASS", "WARN", "FAIL"], default=["WARN", "FAIL"] if s["FAIL"] or s["WARN"] else ["PASS"], key="show")
-        rows = [{"": ICON[c.status], "group": c.group, "check": c.name, "detail": c.detail} for c in r["checks"] if c.status in group]
-        st.dataframe(rows, hide_index=True)
+        st.dataframe([{"": ICON[c.status], "group": c.group, "check": c.name, "detail": c.detail} for c in r["checks"] if c.status in group], hide_index=True)
     with t_logo:
         cols = st.columns(4)
         for i, row in enumerate(r["res"]["logos"]):
             with cols[i % 4]:
-                if row["logo_file"]:
-                    st.image(row["logo_file"], width=140)
-                else:
-                    st.error("no logo")
+                st.image(row["logo_file"], width=140) if row["logo_file"] else st.error("no logo")
                 st.caption(f"**{row['slot']}**  \n{row['name']}  \n{row['website'] or '-'} ({row['website_from']})  \n{row['note']}")
     with t_data:
-        if r.get("conflicts"):
-            st.warning("Merge conflicts (the first file's value was kept) - reorder the files or edit the merged json to change this")
-            st.dataframe([{"field": k, "kept": kept, "ignored": other, "from": f} for k, kept, other, f in r["conflicts"]], hide_index=True)
-        st.write("Values after the field rules (funding / revenue value only, models names only, descriptions fitted):")
         st.json(r["schema"], expanded=False)
         notes = r["res"]["notes"] + r["res"]["report"].warnings
         if notes:
-            st.write("Notes")
             st.write("\n".join(f"- {n}" for n in notes))
     with t_dl:
         st.download_button("⬇️ Download .pptx", r["pptx"].read_bytes(), file_name=r["pptx"].name, key="dl_pptx",
