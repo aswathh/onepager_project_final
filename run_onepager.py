@@ -1,5 +1,13 @@
 """
-run_onepager.py - the whole flow in one command.
+run_onepager.py - the whole backend in ONE file (the UI is app.py).
+
+    company name + product + questionnaire  ->  extract questionnaire -> detect missing fields -> web enrichment for the gaps
+                                            ->  merge + validate -> final structured json              (build_schema)
+    final json -> field rules -> logos from the official websites -> combined json -> LLM -> final json   (prepare_pipeline)
+    final json -> filled one-pager .pptx                                                               (build_pipeline)
+    Sections below: merge helpers | review helpers | research workflow | template map | pipeline | command line.
+
+Command line (same as before):
 
     final schema  ->  field rules (funding/revenue value only, models names only, descriptions fitted to the blocks)
                   ->  logos from the official websites (company + partners + customers + competitors)
@@ -16,7 +24,9 @@ The schema is the sectioned one from the extraction step: {"company": {...}, "pr
 from __future__ import annotations
 
 import argparse
+import hashlib
 import json
+import re
 import shutil
 import subprocess
 import sys
@@ -27,7 +37,7 @@ from pptx import Presentation
 
 from rendering import fill_template as ft
 from schemas.field_definitions import apply_rules_to_sections, get_block_limits
-from rendering.logo_extractor import http_get, run_batch
+from rendering.logo_extractor import http_get, run_batch, slug
 
 # names used by the template map builder  ->  keys of the extraction schema
 TO_SECTION_KEYS = {
@@ -41,6 +51,241 @@ TO_SECTION_KEYS = {
     "deployment_type": "product.deployment_type", "models": "product.models", "ai_framework": "product.ai_framework",
     "serving_framework": "product.serving_framework", "additional_ai_stack": "product.additional_ai_software_stack",
 }
+
+
+# ====================================================================== merge helpers (several schema files -> one)
+EMPTY = (None, "", [], {})
+
+
+def _names(v):
+    """['OpenAI', {'name': 'Mistral AI', 'logo_path': ..}] -> 'OpenAI, Mistral AI'"""
+    if isinstance(v, list):
+        out = [x.get("name") if isinstance(x, dict) else str(x) for x in v]
+        return ", ".join(n for n in out if n)
+    return v
+
+
+def _normalize_schema(d):
+    d = json.loads(json.dumps(d))  # work on a copy
+    d = d.get("final_data", d)
+    for sec in ("company", "product"):
+        d[sec] = {k: _names(v) for k, v in (d.get(sec) or {}).items() if k != "company_logo"}
+    return d
+
+
+def _load_schema_file(path):
+    return _normalize_schema(json._load_schema_file(open(path, encoding="utf-8")))
+
+
+def merge_dicts(items):
+    """items = [(label, dict), ...] in priority order -> (merged, conflicts)."""
+    out, conflicts = {"company": {}, "product": {}}, []
+    for p, raw in items:
+        d = _normalize_schema(raw)
+        for sec in out:
+            for k, v in d[sec].items():
+                cur = out[sec].get(k)
+                if cur in EMPTY:
+                    out[sec][k] = v
+                elif v not in EMPTY and str(v).strip().lower() != str(cur).strip().lower():
+                    conflicts.append((f"{sec}.{k}", cur, v, Path(p).name))
+    return out, conflicts
+
+
+# ====================================================================== review helpers (used by app.py)
+def get_path(data: dict, key: str):
+    sec, _, field = key.partition(".")
+    return (data.get(sec) or {}).get(field)
+
+
+def set_path(data: dict, key: str, value):
+    sec, _, field = key.partition(".")
+    data.setdefault(sec, {})[field] = value if value not in ("", None) else None
+
+
+def template_fields(mapping: dict) -> list[str]:
+    """The text fields the template will show (section keys such as company.headquarters), logo rows excluded."""
+    keys = []
+    for part in ("labels", "shapes"):
+        for v in (mapping.get(part) or {}).values():
+            if isinstance(v, str) and not v.startswith("logo:") and v not in keys:
+                keys.append(v)
+    return keys
+
+
+def field_rows(data: dict, mapping: dict) -> list[dict]:
+    rows = []
+    for k in template_fields(mapping):
+        v = get_path(data, k)
+        if isinstance(v, (list, dict)):  # partner / customer / competitor rows are reviewed as logos
+            continue
+        rows.append({"field": k, "value": v or "", "status": "✅" if v else "❌ empty (N/A on the slide)"})
+    return rows
+
+
+def logo_flag(row: dict) -> tuple[str, str]:
+    """('ok'|'warn'|'missing', why) for one logo row of run_batch."""
+    note = row.get("note", "")
+    if not row.get("logo_file"):
+        return "missing", "no logo found - the name is written instead"
+    if "not from the company site" in note or "Wikimedia" in note:
+        return "warn", "fallback source, NOT the company site - check it is the right brand"
+    if "LOW-RES" in note:
+        return "warn", "low resolution"
+    if row.get("website_verified") is False:
+        return "warn", "website title does not mention the name - check the website"
+    if not row.get("website"):
+        return "warn", "no website"
+    return "ok", "from the official website"
+
+
+def save_manual_logo(work: Path, name: str, data: bytes) -> str:
+    d = Path(work) / "logos" / "manual"
+    d.mkdir(parents=True, exist_ok=True)
+    p = d / f"{slug(name)}-{hashlib.md5(data).hexdigest()[:6]}.png"
+    p.write_bytes(data)
+    return str(p.resolve())
+
+
+def load_fixes(work: Path) -> dict:
+    f = Path(work) / "fixes.json"
+    return json.load(open(f, encoding="utf-8")) if f.exists() else {}
+
+
+def save_fixes(work: Path, fixes: dict):
+    json.dump(fixes, open(Path(work) / "fixes.json", "w", encoding="utf-8"), indent=1, ensure_ascii=False)
+
+
+# ====================================================================== research workflow (name + questionnaire -> final json)
+DERIVED = ("_clean", "_with_logos", "_final")
+
+
+def _norm(s) -> str:
+    return re.sub(r"[^a-z0-9]", "", str(s).lower())
+
+
+def _name_of(data: dict):
+    return (data.get("company") or {}).get("company_name") or data.get("company_name")
+
+
+def _filled(data: dict) -> int:
+    """How many fields of a schema actually hold a value."""
+    return sum(1 for sec in ("company", "product") for k, v in (data.get(sec) or {}).items()
+               if v not in (None, "", [], {}) and k not in ("company_name", "product_name", "website", "company_logo"))
+
+
+def find_saved(company: str, out_root: Path) -> list[tuple[str, dict]]:
+    """Earlier schemas of this company under output/ (newest first). Derived files, logo helper files and earlier auto results are skipped, so a bad earlier run never comes back."""
+    found = []
+    for p in Path(out_root).rglob("*.json"):
+        if p.stem.endswith(DERIVED) or "logos" in p.parts or "auto" in p.parts or ".cache" in str(p):  # auto = our own earlier output
+            continue
+        try:
+            d = json.load(open(p, encoding="utf-8"))
+            if isinstance(d, dict) and _norm(_name_of(d) or "") == _norm(company) and _filled(d) >= 3:
+                found.append((p.stat().st_mtime, p.name, d))
+        except Exception:
+            pass
+    return [(n, d) for _, n, d in sorted(found, key=lambda x: -x[0])]
+
+
+def questionnaire_text_of(qfile) -> str:
+    """Text of an uploaded questionnaire: pdf / docx / pptx via the project reader, txt / md / json as is."""
+    if qfile is None:
+        return ""
+    if Path(qfile.name).suffix.lower() in (".pdf", ".docx", ".pptx"):
+        from document_processing.questionnaire_reader import read_questionnaire
+        return read_questionnaire(qfile) or ""
+    return qfile.getvalue().decode("utf-8", "ignore")
+
+
+def run_search_and_extract(company: str, product: str, questionnaire_text: str, log, saved=()) -> dict:
+    # imported here so the UI starts even before the heavy dependencies are needed
+    from crawling.crawl4ai_extractor import crawl_search_results
+    from crawling.text_chunker import chunk_crawled_pages
+    from llm.ollama_client import check_ollama
+    from llm.questionnaire_extractor import extract_from_questionnaire
+    from llm.web_extractor import extract_from_web
+    from processing.company_identity import filter_search_results_by_identity
+    from processing.merge_results import merge_extractions
+    from processing.missing_fields_detector import detect_missing_fields
+    from processing.relevance_filter import filter_chunks_for_missing_fields
+    from schemas.field_definitions import get_field_definitions
+    from search.ddgs_search import find_official_domain, search_missing_fields
+
+    defs = get_field_definitions()
+    # every schema field must exist (as None): merge_extractions only fills keys that are already present
+    empty = {sec: {k: None for k in fields} for sec, fields in defs.items()}
+    empty["company"]["company_name"] = company
+    empty["product"]["product_name"] = product or None
+
+    log("Checking the local LLM (Ollama) ...")
+    check_ollama()
+
+    sources = []
+    if questionnaire_text.strip():
+        log("1. Extracting the questionnaire ...")
+        q = extract_from_questionnaire(questionnaire_text, company, product or "")
+        sources.append(("questionnaire", q.model_dump() if hasattr(q, "model_dump") else q))
+    sources += [(f"saved: {n}", d) for n, d in saved]
+    if saved:
+        log(f"2. Using what is already known about {company}: {', '.join(n for n, _ in saved)}")
+    sources.append(("template", empty))
+    base, conflicts = merge_dicts(sources)  # questionnaire first, then saved data
+    base = {sec: {k: base.get(sec, {}).get(k) for k in defs[sec]} for sec in defs}  # only real schema fields
+    base["company"]["company_name"] = base["company"]["company_name"] or company
+
+    missing = detect_missing_fields(base)
+    n_missing = len(missing["all_missing_fields"])
+    log(f"3. {n_missing} fields still missing")
+
+    log("Finding the official website ...")
+    domain = find_official_domain(company, product or None)
+    log(f"Official domain: {domain or 'not found (results will not be auto-trusted)'}")
+
+    web_results = {}
+    if n_missing:
+        log("4. Web enrichment for the missing fields only ...")
+        found = search_missing_fields(company, product or None, missing, official_domain=domain)
+        n_raw = sum(len(v.get("results", [])) for v in found.values())
+        found = filter_search_results_by_identity(found, company, official_domain=domain)
+        n_ok = sum(len(v.get("results", [])) for v in found.values())
+        log(f"Search: {n_raw} results, {n_ok} kept after the identity check")
+        if n_ok == 0:
+            raise RuntimeError("Web search gave no usable results (search engine blocked / rate-limited on this network, "
+                               "or the identity check rejected everything). Try again later or another network.")
+        pages = crawl_search_results(found)
+        chunks = chunk_crawled_pages(pages)
+        log(f"Crawled {len(pages)} pages -> {len(chunks)} text chunks")
+        if not chunks:
+            raise RuntimeError("No page text could be crawled. Install the crawler browser once:  uv run crawl4ai-setup")
+        evidence = filter_chunks_for_missing_fields(chunks, missing)
+        log(f"Evidence found for {sum(1 for v in evidence.values() if v.get('evidence'))} of {len(evidence)} fields")
+        web_results = extract_from_web(evidence, company_name=company, product_name=product or None, official_domain=domain)
+        log(f"LLM extracted {sum(1 for v in web_results.values() if v.get('status') == 'extracted')} of {len(web_results)} fields")
+    else:
+        log("4. Nothing missing - no web search needed")
+
+    final, _provenance = merge_extractions(base, web_results)
+    log(f"5. Merged and validated: {_filled(final)} fields filled")
+    if _filled(final) == 0:
+        raise RuntimeError("Nothing could be extracted for this company, so no schema was saved. "
+                           "See the status lines above to find which step produced 0.")
+    if domain and not final["company"].get("website"):
+        final["company"]["website"] = "https://" + domain  # logos are fetched from this official site
+    return final
+
+
+def build_schema(company: str, product: str, qfile, out_root, log, force: bool = False) -> Path:
+    """force = ignore everything saved from earlier runs (research from scratch)."""
+    out_root = Path(out_root)
+    saved = [] if force else find_saved(company, out_root)
+    data = run_search_and_extract(company, product, questionnaire_text_of(qfile), log, saved)
+    p = out_root / "auto" / f"{_norm(company)}.json"
+    p.parent.mkdir(parents=True, exist_ok=True)
+    p.write_text(json.dumps(data, indent=2, ensure_ascii=False), encoding="utf-8")
+    log(f"Final structured json saved -> {p}")
+    return p
 
 
 def section_key(key: str) -> str:
@@ -126,7 +371,7 @@ def _apply_fixes(cleaned: dict, fixes: dict) -> dict:
 
 
 def prepare_pipeline(schema_path, template, out_pptx, *, mapping=None, company_website=None, domains="company_domains.json",
-                     refresh_logos=False, fetch=http_get, log=print, fixes=None) -> dict:
+                     refresh_logos=False, fetch=http_get, log=print, fixes=None, finalize=True) -> dict:
     """STEP A (before anything is built): field rules + logos. Returns everything the review screen needs."""
     out_pptx = Path(out_pptx)
     work = out_pptx.parent
@@ -140,7 +385,8 @@ def prepare_pipeline(schema_path, template, out_pptx, *, mapping=None, company_w
     mapping = repair_map(template, mapping)
 
     schema = json.load(open(schema_path, encoding="utf-8"))
-    cleaned, notes = apply_rules_to_sections(schema, get_block_limits(template, mapping=mapping))
+    limits = get_block_limits(template, mapping=mapping)
+    cleaned, notes = apply_rules_to_sections(schema, limits)
     if fixes:
         cleaned = _apply_fixes(cleaned, fixes)
     cleaned_path = work / f"{stem}_clean.json"
@@ -151,7 +397,21 @@ def prepare_pipeline(schema_path, template, out_pptx, *, mapping=None, company_w
     with_logos = work / f"{stem}_with_logos.json"
     logos = run_batch(cleaned_path, with_logos, work / "logos", company_website, domains,
                       refresh=refresh_logos, fetch=fetch, log=log)
-    return {"out_pptx": out_pptx, "mapping": mapping, "with_logos": with_logos, "cleaned": cleaned, "notes": notes, "logos": logos}
+
+    # combined json (data + logo info) -> LLM -> final json
+    combined = json.load(open(with_logos, encoding="utf-8"))
+    final = combined
+    if finalize:
+        try:
+            from llm.finalizer import finalize_combined
+            final, fnotes = finalize_combined(combined, limits, log)
+            notes = notes + fnotes
+        except Exception as e:  # the rule-based values are already clean; never block the build
+            notes = notes + [f"LLM finalisation skipped ({type(e).__name__}: {e}); rule-based values are used"]
+    final_path = work / f"{stem}_final.json"
+    json.dump(final, open(final_path, "w", encoding="utf-8"), indent=2, ensure_ascii=False)
+    return {"out_pptx": out_pptx, "mapping": mapping, "with_logos": with_logos, "final": final_path, "cleaned": cleaned,
+            "notes": notes, "logos": logos}
 
 
 def build_pipeline(with_logos, template, out_pptx, *, mapping, preview=False) -> dict:
@@ -166,7 +426,7 @@ def run_pipeline(schema_path, template, out_pptx, *, mapping=None, company_websi
                  refresh_logos=False, preview=False, fetch=http_get, log=print, fixes=None) -> dict:
     prep = prepare_pipeline(schema_path, template, out_pptx, mapping=mapping, company_website=company_website, domains=domains,
                             refresh_logos=refresh_logos, fetch=fetch, log=log, fixes=fixes)
-    built = build_pipeline(prep["with_logos"], template, out_pptx, mapping=prep["mapping"], preview=preview)
+    built = build_pipeline(prep["final"], template, out_pptx, mapping=prep["mapping"], preview=preview)
     return {**built, "logos": prep["logos"], "notes": prep["notes"]}
 
 
