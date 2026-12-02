@@ -62,6 +62,21 @@ def rules_for_sections() -> dict:
     return rules
 
 
+def repair_map(template, mapping: dict) -> dict:
+    """Map every {{token}} text box of the template that the map does not know yet. The guesser skipped short placeholders such as
+    {{company_description}} / {{product_description}}, so the two description blocks stayed blank."""
+    import re
+    shapes = mapping.setdefault("shapes", {})
+    prs = Presentation(str(template))
+    for sh, _box in ft._iter_shapes(prs.slides[0].shapes):
+        if getattr(sh, "has_text_frame", False) and sh.has_text_frame and not (getattr(sh, "has_table", False) and sh.has_table):
+            m = re.fullmatch(r"\s*\{\{(\w+)\}\}\s*", sh.text_frame.text)
+            key = TO_SECTION_KEYS.get(m.group(1)) if m else None
+            if key and sh.name not in shapes and key not in shapes.values():
+                shapes[sh.name] = key
+    return mapping
+
+
 def init_map(template: str | Path, map_path: str | Path | None = None) -> Path:
     mp, msgs = ft.build_map(Presentation(str(template)))
     mp = {
@@ -69,6 +84,7 @@ def init_map(template: str | Path, map_path: str | Path | None = None) -> Path:
         "logo_rows": {k: section_key(v) for k, v in mp["logo_rows"].items()},
         "shapes": {k: section_key(v) for k, v in mp["shapes"].items()},
     }
+    mp = repair_map(template, mp)
     dest = Path(map_path) if map_path else Path(template).with_suffix(".map.json")
     json.dump(mp, open(dest, "w", encoding="utf-8"), indent=2, ensure_ascii=False)
     print("\n".join(msgs))
@@ -88,8 +104,30 @@ def render_png(pptx: Path, dpi: int = 110) -> Path | None:
     return out.with_suffix(".png")
 
 
-def run_pipeline(schema_path, template, out_pptx, *, mapping=None, company_website=None, domains="company_domains.json",
-                 refresh_logos=False, preview=False, fetch=http_get, log=print) -> dict:
+def _apply_fixes(cleaned: dict, fixes: dict) -> dict:
+    """Manual corrections from the review screen: {name: {"website":..., "logo_url":..., "logo_path":...}} are written into
+    the partner / customer / competitor entries (and the company itself) so the logo step uses exactly that."""
+    from rendering.logo_extractor import NAME_KEYS, ROWS, SITE_KEYS, _find, norm, split_entries
+    fx = {norm(k): {a: b for a, b in v.items() if b} for k, v in fixes.items()}
+    for keys in ROWS.values():
+        container, key = _find(cleaned, keys)
+        if container is None:
+            continue
+        entries = split_entries(container[key])
+        for e in entries:
+            e.update(fx.get(norm(e["name"]), {}))
+        container[key] = entries
+    nc, nk = _find(cleaned, NAME_KEYS)
+    own = fx.get(norm((nc or {}).get(nk) or ""), {})
+    if own.get("website"):
+        sc, sk = _find(cleaned, SITE_KEYS)
+        (sc or nc)[sk or "website"] = own["website"]
+    return cleaned
+
+
+def prepare_pipeline(schema_path, template, out_pptx, *, mapping=None, company_website=None, domains="company_domains.json",
+                     refresh_logos=False, fetch=http_get, log=print, fixes=None) -> dict:
+    """STEP A (before anything is built): field rules + logos. Returns everything the review screen needs."""
     out_pptx = Path(out_pptx)
     work = out_pptx.parent
     work.mkdir(parents=True, exist_ok=True)
@@ -99,24 +137,37 @@ def run_pipeline(schema_path, template, out_pptx, *, mapping=None, company_websi
         mapping = json.load(open(mp_file, encoding="utf-8")) if mp_file.exists() else {}
     elif not isinstance(mapping, dict):
         mapping = json.load(open(mapping, encoding="utf-8"))
+    mapping = repair_map(template, mapping)
 
-    # 1. field rules
     schema = json.load(open(schema_path, encoding="utf-8"))
     cleaned, notes = apply_rules_to_sections(schema, get_block_limits(template, mapping=mapping))
+    if fixes:
+        cleaned = _apply_fixes(cleaned, fixes)
     cleaned_path = work / f"{stem}_clean.json"
     json.dump(cleaned, open(cleaned_path, "w", encoding="utf-8"), indent=2, ensure_ascii=False)
     for n in notes:
         log(f"field rule: {n}")
 
-    # 2. logos (company + partners + customers + competitors)
-    logos = run_batch(cleaned_path, work / f"{stem}_with_logos.json", work / "logos", company_website, domains,
+    with_logos = work / f"{stem}_with_logos.json"
+    logos = run_batch(cleaned_path, with_logos, work / "logos", company_website, domains,
                       refresh=refresh_logos, fetch=fetch, log=log)
+    return {"out_pptx": out_pptx, "mapping": mapping, "with_logos": with_logos, "cleaned": cleaned, "notes": notes, "logos": logos}
 
-    # 3. fill the template
-    report = ft.fill_template(template, work / f"{stem}_with_logos.json", out_pptx, mapping=mapping,
-                              rules=rules_for_sections(), cache_dir=work / "logos" / ".fill_cache")
-    png = render_png(out_pptx) if preview else None
-    return {"pptx": out_pptx, "png": png, "report": report, "logos": logos, "notes": notes}
+
+def build_pipeline(with_logos, template, out_pptx, *, mapping, preview=False) -> dict:
+    """STEP B (after the review): fill the template from the reviewed json."""
+    out_pptx = Path(out_pptx)
+    report = ft.fill_template(template, with_logos, out_pptx, mapping=mapping, rules=rules_for_sections(),
+                              cache_dir=out_pptx.parent / "logos" / ".fill_cache")
+    return {"pptx": out_pptx, "png": render_png(out_pptx) if preview else None, "report": report}
+
+
+def run_pipeline(schema_path, template, out_pptx, *, mapping=None, company_website=None, domains="company_domains.json",
+                 refresh_logos=False, preview=False, fetch=http_get, log=print, fixes=None) -> dict:
+    prep = prepare_pipeline(schema_path, template, out_pptx, mapping=mapping, company_website=company_website, domains=domains,
+                            refresh_logos=refresh_logos, fetch=fetch, log=log, fixes=fixes)
+    built = build_pipeline(prep["with_logos"], template, out_pptx, mapping=prep["mapping"], preview=preview)
+    return {**built, "logos": prep["logos"], "notes": prep["notes"]}
 
 
 def main():
