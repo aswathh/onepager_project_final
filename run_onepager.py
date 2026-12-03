@@ -37,7 +37,7 @@ from pptx import Presentation
 
 from rendering import fill_template as ft
 from schemas.field_definitions import apply_rules_to_sections, get_block_limits
-from rendering.logo_extractor import http_get, run_batch, slug
+from rendering.logo_extractor import http_get, resolve_website, run_batch, slug
 
 # names used by the template map builder  ->  keys of the extraction schema
 TO_SECTION_KEYS = {
@@ -127,6 +127,8 @@ def field_rows(data: dict, mapping: dict, origin: dict | None = None) -> list[di
 def logo_flag(row: dict) -> tuple[str, str]:
     """('ok'|'warn'|'missing', why) for one logo row of run_batch."""
     note = row.get("note", "")
+    if not row.get("website"):
+        return "missing", "official website not verified - enter it under Fix"
     if not row.get("logo_file"):
         return "missing", "no logo found - the name is written instead"
     if "not from the company site" in note or "Wikimedia" in note:
@@ -283,7 +285,24 @@ def questionnaire_pairs_as_schema(pairs: dict) -> dict:
     return d
 
 
-def run_search_and_extract(company: str, product: str, questionnaire_text: str, log, saved=()) -> dict:
+def find_official_site(company: str, website: str = "", log=print) -> str | None:
+    """Official domain of the company under the strict policy (rendering.logo_extractor.resolve_website). A website typed by
+    the user is trusted; otherwise the domain must match the name AND the homepage (and look like an AI / tech company)."""
+    from urllib.parse import urlparse
+    if website.strip():
+        site = website.strip() if website.strip().startswith("http") else "https://" + website.strip()
+        return urlparse(site).netloc.lower().removeprefix("www.")
+    overrides = {}
+    try:
+        overrides = {_norm(k): v for k, v in json.load(open("company_domains.json", encoding="utf-8")).items()}
+    except Exception:
+        pass
+    site, how, _verified = resolve_website(company, http_get, overrides)
+    log(f"   official website: {site or '-'}  ({how})")
+    return urlparse(site).netloc.lower().removeprefix("www.") if site else None
+
+
+def run_search_and_extract(company: str, product: str, questionnaire_text: str, log, saved=(), website: str = "") -> dict:
     # imported here so the UI starts even before the heavy dependencies are needed
     from crawling.crawl4ai_extractor import crawl_search_results
     from crawling.text_chunker import chunk_crawled_pages
@@ -295,7 +314,7 @@ def run_search_and_extract(company: str, product: str, questionnaire_text: str, 
     from processing.missing_fields_detector import detect_missing_fields
     from processing.relevance_filter import filter_chunks_for_missing_fields
     from schemas.field_definitions import get_field_definitions
-    from search.ddgs_search import find_official_domain, search_missing_fields
+    from search.ddgs_search import search_missing_fields
 
     defs = get_field_definitions()
     # every schema field must exist (as None): merge_extractions only fills keys that are already present
@@ -334,9 +353,9 @@ def run_search_and_extract(company: str, product: str, questionnaire_text: str, 
     n_missing = len(missing["all_missing_fields"])
     log(f"3. {n_missing} fields still missing")
 
-    log("Finding the official website ...")
-    domain = find_official_domain(company, product or None)
-    log(f"Official domain: {domain or 'not found (results will not be auto-trusted)'}")
+    log("Finding the official website (strict name check) ...")
+    domain = find_official_site(company, website, log)
+    log(f"Official domain: {domain or 'not verified - web results will NOT be auto-trusted; type the website in the sidebar'}")
 
     web_results = {}
     if n_missing:
@@ -375,11 +394,11 @@ def run_search_and_extract(company: str, product: str, questionnaire_text: str, 
     return final, origin
 
 
-def build_schema(company: str, product: str, qfile, out_root, log, force: bool = False) -> Path:
+def build_schema(company: str, product: str, qfile, out_root, log, force: bool = False, website: str = "") -> Path:
     """force = ignore everything saved from earlier runs (research from scratch)."""
     out_root = Path(out_root)
     saved = [] if force else find_saved(company, out_root)
-    data, origin = run_search_and_extract(company, product, questionnaire_text_of(qfile), log, saved)
+    data, origin = run_search_and_extract(company, product, questionnaire_text_of(qfile), log, saved, website)
     (out_root / "auto").mkdir(parents=True, exist_ok=True)
     json.dump(origin, open(out_root / "auto" / f"{_norm(company)}.sources.json", "w", encoding="utf-8"), indent=1)
     p = out_root / "auto" / f"{_norm(company)}.json"
@@ -387,6 +406,30 @@ def build_schema(company: str, product: str, qfile, out_root, log, force: bool =
     p.write_text(json.dumps(data, indent=2, ensure_ascii=False), encoding="utf-8")
     log(f"Final structured json saved -> {p}")
     return p
+
+
+def placement_checks(pptx: Path, final_json: dict, mapping: dict) -> list:
+    """Is every value of the final json really ON the slide? One PASS / FAIL line per template field - catches fields that were
+    fetched but not placed (wrong map, rule dropped it, text cut)."""
+    from rendering.validate_output import Check
+    prs = Presentation(str(pptx))
+    texts = []
+    for sh, _box in ft._iter_shapes(prs.slides[0].shapes):
+        if getattr(sh, "has_text_frame", False) and sh.has_text_frame:
+            texts.append(sh.text_frame.text)
+        if getattr(sh, "has_table", False) and sh.has_table:
+            texts += [c.text_frame.text for row in sh.table.rows for c in row.cells]
+    slide = re.sub(r"[^a-z0-9]+", "", " ".join(texts).lower())
+    checks = []
+    for key in template_fields(mapping):
+        v = get_path(final_json, key)
+        if isinstance(v, (list, dict)) or not v:
+            continue
+        want = re.sub(r"[^a-z0-9]+", "", str(v).lower())[:30]
+        ok = want and want in slide
+        checks.append(Check("placement", key, "PASS" if ok else "FAIL",
+                            "on the slide" if ok else f"value '{str(v)[:50]}' is in the json but NOT on the slide"))
+    return checks
 
 
 def section_key(key: str) -> str:
