@@ -51,9 +51,16 @@ def grounded(src: str, out: str) -> bool:
     return True
 
 
-def finalize_combined(combined: dict, limits: dict, log=print, llm=_call_ollama) -> tuple[dict, list[str]]:
+def finalize_combined(combined: dict, limits: dict, log=print, llm=_call_ollama, source: dict | None = None) -> tuple[dict, list[str]]:
+    # `source` = the original answers before the field rules (the rules can cut a long answer badly, e.g. drop the model name).
+    # The LLM rewrites from the original text; if its answer is rejected the rule-cleaned value in `combined` stays.
     fields = {f"{sec}.{k}": v for sec in ("company", "product") for k, v in (combined.get(sec) or {}).items()
               if k not in SKIP and isinstance(v, str) and v.strip()}
+    for key in list(fields):
+        sec, k = key.split(".", 1)
+        raw = ((source or {}).get(sec) or {}).get(k)
+        if isinstance(raw, str) and raw.strip():
+            fields[key] = raw
     if not fields:
         return combined, ["LLM finalisation: no text fields to finish"]
     schema = {"type": "object", "properties": {k: {"type": "string"} for k in fields}, "required": list(fields),
@@ -76,7 +83,7 @@ def finalize_combined(combined: dict, limits: dict, log=print, llm=_call_ollama)
         if why:
             notes.append(f"LLM value for {key} rejected ({why}); original kept")
             continue
-        if new.strip() != src:
+        if new.strip() != (combined.get(sec) or {}).get(f):
             final[sec][f] = new.strip()
             changed += 1
     return final, [f"LLM finished {changed} of {len(fields)} text fields"] + notes
