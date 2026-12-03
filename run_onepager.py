@@ -233,7 +233,9 @@ def _label_key(cell: str):
 
 def _real(v: str):
     v = (v or "").strip()
-    return None if v.lower().strip(" .") in NULL_WORDS else v
+    if v.lower().strip(" .") in NULL_WORDS or (len(v) <= 60 and re.match(r"^(n/?a|not applicable|none|nil)\b", v, re.I)):
+        return None  # "NA", "Not applicable (no training workload)." = no answer
+    return v
 
 
 def parse_questionnaire_pairs(text: str) -> dict:
@@ -253,12 +255,16 @@ def parse_questionnaire_pairs(text: str) -> dict:
                 if not key:
                     continue
                 if key.startswith("@"):
-                    if cols and len(cells) > max(cols):
-                        tr, inf = _real(cells[cols[0]]), _real(cells[cols[1]])
-                    else:  # no column header: first / last value after the label
-                        vals = [_real(v) for v in cells[i + 1:] if _label_key(v) is None]
-                        vals = [v for v in vals if v]
-                        tr, inf = (None, vals[-1] if vals else None)
+                    vals = [(j, v) for j, v in enumerate(cells) if j > i and v.strip() and not _label_key(v)]
+                    tr = inf = None
+                    if cols:  # a value right of (or at) the Inference column is inference, anything left of it is training
+                        for j, v in vals:
+                            if j >= cols[1]:
+                                inf = inf or _real(v)
+                            else:
+                                tr = tr or _real(v)
+                    elif vals:
+                        tr, inf = (_real(vals[0][1]), _real(vals[-1][1])) if len(vals) > 1 else (None, _real(vals[0][1]))
                     if key == "@product.hardware":
                         for k2, v2 in (("product.training_hardware", tr), ("product.inference_hardware", inf)):
                             if v2:
@@ -398,7 +404,17 @@ def build_schema(company: str, product: str, qfile, out_root, log, force: bool =
     """force = ignore everything saved from earlier runs (research from scratch)."""
     out_root = Path(out_root)
     saved = [] if force else find_saved(company, out_root)
-    data, origin = run_search_and_extract(company, product, questionnaire_text_of(qfile), log, saved, website)
+    qtext = questionnaire_text_of(qfile)
+    (out_root / "auto").mkdir(parents=True, exist_ok=True)
+    qpath = out_root / "auto" / f"{_norm(company)}.questionnaire.txt"
+    if qtext.strip():
+        qpath.write_text(qtext, encoding="utf-8")  # what was really read from the uploaded file (shown in the app's Data tab)
+        if len(parse_questionnaire_pairs(qtext)) < 3:
+            log(f"   WARNING: only {len(parse_questionnaire_pairs(qtext))} labelled answers found in {len(qtext)} characters of questionnaire text - "
+                "check the 'What was read from the questionnaire' box in the Data tab")
+    elif qpath.exists():
+        qpath.unlink()
+    data, origin = run_search_and_extract(company, product, qtext, log, saved, website)
     (out_root / "auto").mkdir(parents=True, exist_ok=True)
     json.dump(origin, open(out_root / "auto" / f"{_norm(company)}.sources.json", "w", encoding="utf-8"), indent=1)
     p = out_root / "auto" / f"{_norm(company)}.json"
@@ -554,7 +570,7 @@ def prepare_pipeline(schema_path, template, out_pptx, *, mapping=None, company_w
     if finalize:
         try:
             from llm.finalizer import finalize_combined
-            final, fnotes = finalize_combined(combined, limits, log)
+            final, fnotes = finalize_combined(combined, limits, log, source=schema)
             notes = notes + fnotes
         except Exception as e:  # the rule-based values are already clean; never block the build
             notes = notes + [f"LLM finalisation skipped ({type(e).__name__}: {e}); rule-based values are used"]
