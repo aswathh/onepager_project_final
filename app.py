@@ -21,7 +21,7 @@ from pptx import Presentation
 from rendering import fill_template as ft
 from rendering.logo_extractor import check_web, http_get, slug
 from rendering.validate_output import summarize, validate_onepager
-from run_onepager import (build_pipeline, build_schema, field_rows, placement_checks, init_map, load_fixes, logo_flag, prepare_pipeline,
+from run_onepager import (build_pipeline, build_schema, field_rows, parse_questionnaire_pairs, placement_checks, init_map, load_fixes, logo_flag, prepare_pipeline,
                           render_png, save_fixes, save_manual_logo, set_path)  # the whole backend is run_onepager.py
 
 ROOT = Path(__file__).resolve().parent
@@ -243,6 +243,13 @@ if prep and r:
                 st.image(row["logo_file"], width=140) if row["logo_file"] else st.error("no logo")
                 st.caption(f"**{row['slot']}**  \n{row['name']}  \n{row['website'] or '-'} ({row['website_from']})  \n{row['note']}")
     with t_data:
+        qtxt = prep["schema_path"].with_suffix(".questionnaire.txt")
+        if qtxt.exists():
+            with st.expander("What was read from the questionnaire"):
+                text = qtxt.read_text(encoding="utf-8")
+                st.write("Labelled answers found word for word:")
+                st.dataframe([{"field": k, "value": v[:200]} for k, v in parse_questionnaire_pairs(text).items()], hide_index=True)
+                st.text_area("Text extracted from the file", text[:6000], height=200)
         st.json(r["schema"], expanded=False)
         notes = prep["notes"] + r["report"].warnings
         if notes:
