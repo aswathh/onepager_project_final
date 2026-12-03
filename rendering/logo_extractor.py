@@ -49,9 +49,9 @@ BROWSER_HEADERS = {
     "Accept": "text/html,application/xhtml+xml,image/avif,image/webp,image/svg+xml,image/*,*/*;q=0.8",
     "Accept-Language": "en-US,en;q=0.9",
 }
-# Wikimedia (Wikidata / Commons) refuses browser-like or anonymous user agents; its policy asks for a descriptive one.
+# Wikimedia (Wikidata / Commons) refuses browser-like or anonymous user agents, so it gets a plain descriptive one.
 WIKI_HEADERS = {
-    "User-Agent": "OnePagerLogoBot/1.0 (https://github.com/aswathh/onepager_project_full; one-pager generator) python-requests",
+    "User-Agent": "LogoFetcher/1.0 (one-pager generator) python-requests",
     "Accept": "application/json, image/*, */*;q=0.8",
 }
 WIKI_HOSTS = ("wikidata.org", "wikimedia.org", "wikipedia.org")
