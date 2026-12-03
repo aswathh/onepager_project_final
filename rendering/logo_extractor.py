@@ -605,46 +605,190 @@ def _title_text(html: str) -> str:
     return " ".join(bits)
 
 
-def homepage_matches(domain: str, name: str, fetch: Fetcher) -> Optional[bool]:
-    """Does the homepage mention the company name in its title? None = homepage could not be fetched."""
-    try:
-        html = fetch("https://" + domain).decode("utf-8", "ignore")
-    except Exception:
+# ------------------------------------------------------------------ STRICT official-website policy
+# A website is accepted ONLY when its domain AND its homepage agree with the company name (and look like an AI / tech company).
+# No "first result that contains the name", no "doubtful" fallback: when nothing passes, the website stays empty and the
+# review screen asks you to enter it. Score = domain grade (0-3) + page evidence (0-5) + AI context (-1..+1).
+BLOCKED_SITES = (
+    "linkedin.com", "facebook.com", "twitter.com", "x.com", "instagram.com", "youtube.com", "tiktok.com", "wikipedia.org",
+    "wikidata.org", "wikimedia.org", "crunchbase.com", "glassdoor.com", "g2.com", "capterra.com", "pitchbook.com", "zoominfo.com",
+    "bloomberg.com", "reddit.com", "medium.com", "github.com", "gitlab.com", "huggingface.co", "producthunt.com", "techcrunch.com",
+    "forbes.com", "tracxn.com", "owler.com", "apollo.io", "rocketreach.co", "cbinsights.com", "dealroom.co", "craft.co",
+    "sec.gov", "bing.com", "google.com", "quora.com", "trustpilot.com", "getapp.com", "softwareadvice.com", "sourceforge.net",
+    "alternativeto.net", "similarweb.com", "clutch.co", "indeed.com", "naukri.com", "ambitionbox.com", "dnb.com",
+    "opencorporates.com", "play.google.com", "apps.apple.com", "slideshare.net", "yahoo.com", "msn.com", "ycombinator.com")
+NAME_TAILS = {"technology", "technologies", "tech", "inc", "ltd", "llc", "corp", "corporation", "gmbh", "bv", "pvt", "limited", "company", "co"}
+LABEL_SUFFIX = {"ai", "hq", "labs", "lab", "app", "io", "tech", "technology", "technologies", "world", "inc", "corp", "group",
+                "systems", "software", "cloud", "data", "health", "robotics", "analytics"}
+AI_WORDS = re.compile(r"\b(a\.?i\.?|artificial intelligence|machine learning|deep learning|llms?|large language|generative|neural|"
+                      r"computer vision|foundation models?|inference|gpus?|models?|analytics|automation|algorithms?)\b", re.I)
+
+
+def _blocked(host: str) -> bool:
+    return any(host == b or host.endswith("." + b) for b in BLOCKED_SITES)
+
+
+def _variants(name: str) -> tuple[str, str]:
+    """(full, core) compact names: 'AICUDA Technology' -> ('aicudatechnology', 'aicuda')."""
+    words = re.findall(r"[A-Za-z0-9]+", name)
+    core = list(words)
+    while len(core) > 1 and core[-1].lower() in NAME_TAILS:
+        core.pop()
+    return norm(name), norm(" ".join(core))
+
+
+def _domain_grade(host: str, full: str, core: str) -> int:
+    """3 = the domain IS the name, 2 = name + a small suffix (getx, xai, xhq), 1 = name inside a longer word (weak), 0 = unrelated."""
+    parts = host.lower().removeprefix("www.").split(".")
+    sld = parts[-3] if len(parts) >= 3 and parts[-2] in ("co", "com", "org", "net", "ac") else (parts[-2] if len(parts) >= 2 else parts[0])
+    labels = {re.sub(r"[^a-z0-9]", "", x) for x in {parts[0], sld}}
+    compact = labels | {sld.replace("-", "") + parts[-1]}  # mistral + ai -> mistralai
+    variants = [v for v in {full, core} if len(v) >= 3]
+    if any(c in variants for c in compact):
+        return 3
+    best = 0
+    for c in labels:
+        for v in variants:
+            if (c.startswith(v) and c[len(v):] in LABEL_SUFFIX) or (c.endswith(v) and c[:-len(v)] in LABEL_SUFFIX):
+                best = max(best, 2)
+            elif v in c:
+                best = max(best, 1)
+    return best
+
+
+def _facts(html: str) -> dict:
+    """Name-related facts of a homepage: title, site name, JSON-LD organisation names, h1, description, copyright line."""
+    def first(rx):
+        m = re.search(rx, html, re.I | re.S)
+        return re.sub(r"<[^>]+>|\s+", " ", m.group(1)).strip() if m else ""
+    names = []
+    for blob in re.findall(r'<script[^>]+application/ld\+json[^>]*>(.*?)</script>', html, re.I | re.S):
+        try:
+            for o in (lambda d: d if isinstance(d, list) else [d])(json.loads(blob)):
+                if isinstance(o, dict) and o.get("name") and str(o.get("@type", "")).lower() in ("organization", "corporation", "website", "localbusiness", "softwareapplication"):
+                    names.append(str(o["name"]))
+        except Exception:
+            pass
+    text = re.sub(r"<(script|style)[^>]*>.*?</\1>|<[^>]+>", " ", html, flags=re.I | re.S)[:20000]
+    return {"title": first(r"<title[^>]*>(.*?)</title>"),
+            "site_name": first(r'property=["\']og:site_name["\'][^>]*content=["\']([^"\']+)') or first(r'name=["\']application-name["\'][^>]*content=["\']([^"\']+)'),
+            "ld_names": names, "h1": first(r"<h1[^>]*>(.*?)</h1>"),
+            "desc": first(r'name=["\']description["\'][^>]*content=["\']([^"\']+)') or first(r'property=["\']og:description["\'][^>]*content=["\']([^"\']+)'),
+            "copyright": first(r"(?:©|&copy;|copyright)\s*(?:\d{4}\s*[-–]?\s*\d{0,4})?\s*([^<\n|.]{2,60})"),
+            "text": text}
+
+
+def _page_points(f: dict, full: str, core: str) -> tuple[int, str]:
+    variants = [v for v in {full, core} if len(v) >= 3]
+    has = lambda t: bool(t) and any(v in norm(t) for v in variants)
+    eq = lambda t: bool(t) and any(norm(t) == v or (norm(t).startswith(v) and norm(t)[len(v):] in LABEL_SUFFIX) for v in variants)
+    pts, why = 0, []
+    brand = [f["site_name"]] + f["ld_names"]
+    if any(eq(b) for b in brand if b):
+        pts, why = 3, ["site name"]
+    elif any(has(b) for b in brand if b):
+        pts, why = 2, ["site name contains it"]
+    if has(f["title"]):
+        pts, why = max(pts, 2), why + ["title"]
+    extra = sum(1 for t in (f["h1"], f["desc"], f["copyright"]) if has(t))
+    pts += min(extra, 2)
+    if extra:
+        why.append("page text")
+    if any(b for b in brand if b) and not any(has(b) for b in brand if b):
+        pts -= 3  # the page calls itself something else
+        why.append("DIFFERENT site name")
+    return pts, ", ".join(why) or "name not on the page"
+
+
+def _check_site(host: str, source: str, name: str, fetch: Fetcher, ai: bool = True) -> Optional[tuple[str, str, Optional[bool], int]]:
+    """-> (site, how, verified, score) or None when the strict policy rejects the candidate."""
+    full, core = _variants(name)
+    grade = _domain_grade(host, full, core)
+    html = None
+    for url in (f"https://{host}", f"https://www.{host}"):
+        try:
+            html = fetch(url).decode("utf-8", "ignore")
+            break
+        except Exception:
+            pass
+    if html is None and grade >= 2:  # blocked for plain scripts (403): read it like a browser
+        try:
+            html = rendered_html(f"https://{host}") or None
+        except Exception:
+            html = None
+    if html is None:  # homepage unreadable: only an exact domain match from a trusted source passes
+        if grade == 3 and source in ("wikidata", "web search"):
+            return f"https://{host}", f"{source}; domain equals the name, homepage unreadable", None, 3
         return None
-    return norm(name) in norm(_title_text(html)) or norm(name) in norm(domain)
+    f = _facts(html)
+    pts, why = _page_points(f, full, core)
+    hits = len(AI_WORDS.findall(" ".join([f["title"], f["desc"], f["h1"], f["text"][:6000]])))
+    ai_pt = (1 if hits >= 3 else (-1 if hits == 0 else 0)) if ai else 0
+    score = grade + pts + ai_pt
+    ok = (grade >= 1 and pts >= 2 and score >= 5) or (source == "wikidata" and pts >= 2 and score >= 3)
+    if not ok:
+        return None
+    return f"https://{host}", f"{source}: score {score} (domain {grade}/3; {why}{'; AI company' if ai_pt > 0 else ''})", True, score
 
 
-def resolve_website(name: str, fetch: Fetcher, overrides: dict[str, str]) -> tuple[Optional[str], str, Optional[bool]]:
-    """STEP 1 of every logo: find the OFFICIAL website of a company (same finder the research step uses for the main company).
-    Order: your company_domains.json -> web search (find_official_domain) -> Wikidata -> guessed domains.
-    -> (website, how, verified); verified = the homepage title mentions the name (None = homepage unreadable)."""
+def homepage_matches(domain: str, name: str, fetch: Fetcher) -> Optional[bool]:
+    """Kept for compatibility: does the homepage of `domain` pass the strict name check?  None = homepage unreadable."""
+    r = _check_site(domain, "web search", name, fetch, ai=False)
+    return None if (r and r[2] is None) else bool(r)
+
+
+def _search_hosts(name: str, ai: bool) -> list[str]:
+    try:
+        from search.ddgs_search import search_web
+    except Exception:
+        return []
+    hosts: list[str] = []
+    for q in ([f'"{name}" official website', f"{name} AI company"] if ai else [f'"{name}" official website']):
+        try:
+            results = search_web(q, max_results=8)
+        except Exception:
+            continue
+        for r in results or []:
+            h = (r.get("domain") or domain_of(r.get("url", ""))).lower().removeprefix("www.")
+            if h and not _blocked(h) and h not in hosts:
+                hosts.append(h)
+    return hosts
+
+
+def resolve_website(name: str, fetch: Fetcher, overrides: dict[str, str], ai: bool = True) -> tuple[Optional[str], str, Optional[bool]]:
+    """STEP 1 of every logo (and of the research step): the OFFICIAL website of a company, under the strict policy above.
+    Sources: your company_domains.json (trusted) -> Wikidata website -> web search results -> guessed domains.
+    -> (website, how, verified). verified True = domain and homepage match; None = domain equals the name but the homepage
+    could not be read; (None, 'not found ...', None) = nothing passed, enter the website yourself."""
     if norm(name) in overrides:
         return overrides[norm(name)], "override", True
-    doubtful = None  # a candidate whose homepage does not mention the name: used only if nothing better turns up
-
-    try:
-        from search.ddgs_search import find_official_domain
-        dom = find_official_domain(name)
-    except Exception:
-        dom = None
-    if dom:
-        site, ok = "https://" + dom.removeprefix("www."), homepage_matches(dom, name, fetch)
-        if ok is not False:
-            return site, "web search", ok
-        doubtful = (site, "web search", False)
-
+    full, core = _variants(name)
+    cands: list[tuple[str, str]] = []
     wd = wikidata_lookup(name, fetch)
     if wd and wd.get("website"):
-        ok = homepage_matches(domain_of(wd["website"]), name, fetch)
-        if ok is not False:
-            return wd["website"], "wikidata", ok
-        doubtful = doubtful or (wd["website"], "wikidata", False)
-
-    base = norm(name)
-    for tld in GUESS_TLDS:  # e.g. assessli.com, assessli.ai ... accepted only when the page title mentions the name
-        if homepage_matches(f"{base}.{tld}", name, fetch):
-            return f"https://{base}.{tld}", "guessed (title matches)", True
-    return doubtful or (None, "not found", None)
+        cands.append((domain_of(wd["website"]).removeprefix("www."), "wikidata"))
+    cands += [(h, "web search") for h in _search_hosts(name, ai)]
+    cands = [c for c in cands if c[1] == "wikidata" or _domain_grade(c[0], full, core) >= 1]  # unrelated domains are never even opened
+    best, tried = None, set()
+    for host, src in cands[:8]:
+        if host in tried:
+            continue
+        tried.add(host)
+        r = _check_site(host, src, name, fetch, ai)
+        if r and (best is None or r[3] > best[3]):
+            best = r
+        if best and best[3] >= 8:
+            break
+    if best is None:  # last resort: guessed domains, accepted only with a readable, matching homepage
+        for tld in ("ai", "com", "io", "co", "world", "tech", "app"):
+            host = f"{full}.{tld}"
+            if host in tried:
+                continue
+            r = _check_site(host, "guessed", name, fetch, ai)
+            if r and r[2]:
+                best = r
+                break
+    return (best[0], best[1], best[2]) if best else (None, "not found - no candidate passed the strict name check", None)
 
 
 # ------------------------------------------------------------------ batch run
@@ -697,7 +841,7 @@ def run_batch(schema_path, out_path, logo_dir="logos", company_website=None, dom
     log("STEP 1 - official websites")
     for n in sorted(names):
         w, how, ver = resolved[n]
-        log(f"  {n:<24}{w or '-':<34}({how}{'' if ver is not False else ', CHECK: title does not mention the name'})")
+        log(f"  {n:<24}{w or '-':<34}({how}{'' if ver is not None else ', CHECK: homepage could not be read'})")
     log("STEP 2 - logos from those websites")
 
     # ---- fetch logos
