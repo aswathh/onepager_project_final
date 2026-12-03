@@ -21,7 +21,7 @@ from pptx import Presentation
 from rendering import fill_template as ft
 from rendering.logo_extractor import check_web, http_get, slug
 from rendering.validate_output import summarize, validate_onepager
-from run_onepager import (build_pipeline, build_schema, field_rows, init_map, load_fixes, logo_flag, prepare_pipeline,
+from run_onepager import (build_pipeline, build_schema, field_rows, placement_checks, init_map, load_fixes, logo_flag, prepare_pipeline,
                           render_png, save_fixes, save_manual_logo, set_path)  # the whole backend is run_onepager.py
 
 ROOT = Path(__file__).resolve().parent
@@ -120,7 +120,7 @@ def build(prep: dict, template: Path, fields: dict | None):
         set_path(data, k, v)
     json.dump(data, open(prep["final"], "w", encoding="utf-8"), indent=2, ensure_ascii=False)
     built = build_pipeline(prep["final"], template, prep["out_pptx"], mapping=prep["mapping"])
-    checks = validate_onepager(prep["out_pptx"], data, prep["mapping"])
+    checks = validate_onepager(prep["out_pptx"], data, prep["mapping"]) + placement_checks(prep["out_pptx"], data, prep["mapping"])
     return {"report": built["report"], "checks": checks, "schema": data, "pptx": prep["out_pptx"]}
 
 
@@ -151,7 +151,7 @@ if st.button("Generate one-pager", type="primary", disabled=not (company and tem
                 ok, why = check_web()
                 if not ok:
                     raise RuntimeError(f"Cannot reach the web, so official logos cannot be fetched: {why}")
-            schema_path = build_schema(company, product, qfile, OUT, status.write, force=ignore_saved)
+            schema_path = build_schema(company, product, qfile, OUT, status.write, force=ignore_saved, website=website)
             work = OUT / "onepagers" / slug(company_name_of(schema_path) or schema_path.stem)
             work.mkdir(parents=True, exist_ok=True)
             prep = prepare(schema_path, template, website, fetch_web, load_fixes(work), status)
