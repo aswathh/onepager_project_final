@@ -3,7 +3,7 @@ app.py - Streamlit UI for the one-pager project.
 
 uv run streamlit run app.py
 
-Company name + product + questionnaire -> everything runs in the backend (questionnaire -> missing fields -> web search for the
+Company name + product + questionnaire -> everything runs in the backend, then YOU review and fill in the gaps (questionnaire -> missing fields -> web search for the
 gaps -> merge -> logos from the OFFICIAL websites -> combined json -> LLM -> final json -> one-pager). Then check / fix and download.
 """
 from __future__ import annotations
@@ -21,8 +21,10 @@ from pptx import Presentation
 from rendering import fill_template as ft
 from rendering.logo_extractor import check_web, http_get, slug
 from rendering.validate_output import summarize, validate_onepager
-from run_onepager import (build_pipeline, build_schema, field_rows, parse_questionnaire_pairs, placement_checks, init_map, load_fixes, logo_flag, prepare_pipeline,
-                          render_png, save_fixes, save_manual_logo, set_path)  # the whole backend is run_onepager.py
+from run_onepager import (ROW_KEYS, build_pipeline, build_schema, current_names, field_rows, init_map, load_fixes, load_user_values,
+                          logo_flag, parse_questionnaire_pairs, placement_checks, prepare_pipeline, render_png, save_fixes,
+                          save_manual_logo, save_user_values, schema_with_rows, set_path)  # the whole backend is run_onepager.py
+from schemas.field_definitions import get_field_definitions  # the whole backend is run_onepager.py
 
 ROOT = Path(__file__).resolve().parent
 OUT = ROOT / "output"
@@ -98,27 +100,47 @@ def draw_preview(pptx: Path, width: int = 1300) -> Image.Image:
 
 
 # ------------------------------------------------------------------ backend run
-def prepare(schema_path: Path, template: Path, website: str, fetch_web: bool, fixes: dict, status, finalize: bool = True):
+DEFS = get_field_definitions()
+
+
+def describe(key: str):
+    """(label, help text) of a field for the questions shown to the user."""
+    sec, f = key.split(".", 1)
+    d = (DEFS.get(sec) or {}).get(f) or {}
+    name = d.get("display_name") or {"company.website": "Company website"}.get(key) or f.replace("_", " ").title()
+    hint = " ".join(x for x in (d.get("description"), ("Format: " + d["answer_format"]) if d.get("answer_format") else "") if x)
+    return name, hint
+
+
+def prepare(schema_path: Path, template: Path, website: str, fetch_web: bool, fixes: dict, status, finalize: bool = True, user_values=None):
     name = company_name_of(schema_path) or schema_path.stem
     out_pptx = OUT / "onepagers" / slug(name) / f"{slug(name)}.pptx"
+    out_pptx.parent.mkdir(parents=True, exist_ok=True)
     map_file = template.with_suffix(".map.json")
     if not map_file.exists():  # without a map nothing is placed in the template
         status.write("No template map yet - creating it automatically ...")
         init_map(template)
     mapping = json.load(open(map_file, encoding="utf-8"))
     status.write("6. Logos from the official websites, then the combined json goes to the LLM ...")
-    prep = prepare_pipeline(schema_path, template, out_pptx, mapping=mapping, company_website=website or None,
+    src = schema_with_rows(schema_path, out_pptx.parent, user_values or {})  # partner / customer names you typed come first
+    prep = prepare_pipeline(src, template, out_pptx, mapping=mapping, company_website=website or None,
                             fetch=http_get if fetch_web else _offline, fixes=fixes, finalize=finalize,
                             log=lambda m: status.write(m) if m.startswith(("STEP", "LLM")) else None)
     return {**prep, "name": name, "schema_path": schema_path, "work": out_pptx.parent}
 
 
-def build(prep: dict, template: Path, fields: dict | None):
-    """Fill the template from the final json (+ the fields the user edited), then validate."""
+def write_values(prep: dict, values: dict):
+    """Write the values the user typed / edited into the final json (exactly as typed, the LLM never touches them)."""
     data = json.load(open(prep["final"], encoding="utf-8"))
-    for k, v in (fields or {}).items():
+    for k, v in values.items():
         set_path(data, k, v)
     json.dump(data, open(prep["final"], "w", encoding="utf-8"), indent=2, ensure_ascii=False)
+    return data
+
+
+def build(prep: dict, template: Path, values: dict | None):
+    """Fill the template from the final json (+ the values the user confirmed), then validate."""
+    data = write_values(prep, values or {})
     built = build_pipeline(prep["final"], template, prep["out_pptx"], mapping=prep["mapping"])
     checks = validate_onepager(prep["out_pptx"], data, prep["mapping"]) + placement_checks(prep["out_pptx"], data, prep["mapping"])
     return {"report": built["report"], "checks": checks, "schema": data, "pptx": prep["out_pptx"]}
@@ -126,6 +148,7 @@ def build(prep: dict, template: Path, fields: dict | None):
 
 # ------------------------------------------------------------------ page
 st.title("📄 One-pager generator")
+st.caption("Step 1: the backend collects the data  ->  Step 2: YOU fill the gaps and check everything  ->  Step 3: the final one-pager is created")
 
 with st.sidebar:
     st.header("Settings")
@@ -135,15 +158,15 @@ with st.sidebar:
         st.error("No template in templates/. Put your .pptx template in the templates/ folder")
     website = st.text_input("Company website (optional)", placeholder="https://www.company.com", key="website")
     fetch_web = st.checkbox("Fetch logos from the official websites", True, key="fetch_web")
-    ignore_saved = st.checkbox("Ignore data saved from earlier runs", False, key="ignore_saved")
+    ignore_saved = st.checkbox("Ignore data and answers saved from earlier runs", False, key="ignore_saved")
 
 company = st.text_input("Company name", placeholder="e.g. Assessli", key="company")
 product = st.text_input("Product name (optional)", key="product",
-                        help="Shown in the blue box. If the questionnaire has no product name, type it here.")
+                        help="Shown in the blue box. If the questionnaire has no product name, type it here or in step 2.")
 qfile = st.file_uploader("Questionnaire (optional)", type=["pdf", "docx", "pptx", "txt", "md", "json"], key="qfile")
 
-if st.button("Generate one-pager", type="primary", disabled=not (company and template), key="go"):
-    for k in ("prep", "result", "fields"):
+if st.button("1. Collect the data", type="primary", disabled=not (company and template), key="go"):
+    for k in ("prep", "result", "stage"):
         st.session_state.pop(k, None)
     with st.status("Working in the backend ...", expanded=True) as status:
         try:
@@ -154,34 +177,131 @@ if st.button("Generate one-pager", type="primary", disabled=not (company and tem
             schema_path = build_schema(company, product, qfile, OUT, status.write, force=ignore_saved, website=website)
             work = OUT / "onepagers" / slug(company_name_of(schema_path) or schema_path.stem)
             work.mkdir(parents=True, exist_ok=True)
-            prep = prepare(schema_path, template, website, fetch_web, load_fixes(work), status)
-            status.write("7. Filling the template and validating ...")
-            st.session_state["prep"] = prep
-            st.session_state["result"] = build(prep, template, None)
-            st.session_state["ver"] = st.session_state.get("ver", 0) + 1
-            status.update(label="Done", state="complete")
+            uv = {} if ignore_saved else load_user_values(work)  # answers you gave in an earlier run of this company
+            prep = prepare(schema_path, template, website, fetch_web, load_fixes(work), status, user_values=uv)
+            write_values(prep, {k: v for k, v in uv.items() if k not in ROW_KEYS})
+            prep["user_keys"] = sorted(uv)
+            st.session_state.update(prep=prep, stage="review", ver=st.session_state.get("ver", 0) + 1)
+            status.update(label="Data collected - now please review it (step 2 below)", state="complete")
         except Exception as e:  # show the problem instead of a stack trace
             status.update(label=f"Failed: {e}", state="error")
 
-prep, r = st.session_state.get("prep"), st.session_state.get("result")
-if prep and r:
-    s = summarize(r["checks"])
-    flags = [logo_flag(x) for x in prep["logos"]]
+prep, stage, r = st.session_state.get("prep"), st.session_state.get("stage"), st.session_state.get("result")
+
+# ------------------------------------------------------------------ step 2: human in the loop (nothing is built yet)
+if prep and stage == "review":
+    ver = st.session_state["ver"]
+    st.header(f"2. Review and complete: {prep['name']}")
+    st.info("The slide is NOT built yet. Please fill in the missing values and correct anything that is wrong. "
+            "A value you leave empty will be shown as N/A on the slide.")
+    final = json.load(open(prep["final"], encoding="utf-8"))
     try:
         origin = json.load(open(prep["schema_path"].with_suffix(".sources.json"), encoding="utf-8"))
     except Exception:
         origin = {}
-    rows = field_rows(r["schema"], prep["mapping"], origin)
-    n_empty, n_logo = sum(1 for x in rows if not x["value"]), sum(1 for f in flags if f[0] != "ok")
+    origin.update({k: "you (saved earlier)" for k in prep.get("user_keys", [])})
+    rows = field_rows(final, prep["mapping"], origin)
+    missing, found = [x for x in rows if not x["value"]], [x for x in rows if x["value"]]
+    values, typed = {}, {}  # values = everything the form holds now, typed = what the user changed or added
+
+    st.subheader(f"A. Missing information ({len(missing)})")
+    if not missing:
+        st.success("Nothing is missing.")
+    for x in missing:
+        label, hint = describe(x["field"])
+        v = st.text_input(label, key=f"miss_{ver}_{x['field']}", placeholder="type the value, or leave empty to show N/A", help=hint or None)
+        if v.strip():
+            values[x["field"]] = typed[x["field"]] = v.strip()
+
+    st.subheader(f"B. Found values ({len(found)}) - edit anything that is wrong")
+    if found:
+        edited = st.data_editor([{**x, "field": describe(x["field"])[0], "key": x["field"]} for x in found], hide_index=True,
+                                disabled=["field", "key", "source", "status"], use_container_width=True, key=f"found_{ver}",
+                                column_config={"key": None, "status": None, "value": st.column_config.TextColumn("value (editable)", width="large")})
+        edited = list(edited) if isinstance(edited, list) else edited.to_dict("records")
+        for x, o in zip(edited, found):
+            values[o["field"]] = x["value"]
+            if (x["value"] or "") != o["value"]:
+                typed[o["field"]] = (x["value"] or "").strip()
+
+    st.subheader("C. Partners, customers, competitors and logos")
+    st.caption("Type the company names separated by commas. Every logo is fetched from that company's official website.")
+    names_new = {}
+    for key in ROW_KEYS:
+        label = {"company.gtm_partners": "GTM partners", "company.key_customers": "Key customers", "company.competitors": "Main competitors"}[key]
+        cur = current_names(final, key)
+        t = st.text_input(label + " (names separated by commas)", cur, key=f"rows_{ver}_{key}")
+        if t.strip() != cur.strip():
+            names_new[key] = t.strip()
+    flags = [logo_flag(x) for x in prep["logos"]]
+    fx_new, shown, cols = {}, set(), st.columns(4)
+    for i, (row, (level, why)) in enumerate(zip(prep["logos"], flags)):
+        with cols[i % 4]:
+            st.image(row["logo_file"], width=150) if row["logo_file"] else st.error("no logo")
+            st.caption(f"{ {'ok': '✅', 'warn': '⚠️', 'missing': '❌'}[level] } **{row['slot']}**  \n{row['name']}  \n{why}")
+            if row["name"] in shown:
+                continue
+            shown.add(row["name"])
+            with st.expander("Fix", expanded=level != "ok"):
+                site = st.text_input("Official website", row["website"] or "", key=f"site_{ver}_{i}")
+                url = st.text_input("Direct logo image URL", "", key=f"url_{ver}_{i}")
+                up = st.file_uploader("or upload the logo", type=["png", "jpg", "jpeg", "webp"], key=f"up_{ver}_{i}")
+                fx = {}
+                if site and site != (row["website"] or ""):
+                    fx["website"] = site
+                if url:
+                    fx["logo_url"] = url
+                if up is not None:
+                    fx["logo_path"] = save_manual_logo(prep["work"], row["name"], up.getvalue())
+                if fx:
+                    fx_new[row["name"]] = fx
+    if st.button("Apply company names and logo fixes (fetch the logos again)", disabled=not (names_new or fx_new), key=f"refix_{ver}"):
+        fixes = load_fixes(prep["work"])
+        for k, v in fx_new.items():
+            fixes[k] = {**fixes.get(k, {}), **v}
+        save_fixes(prep["work"], fixes)
+        uv = load_user_values(prep["work"])
+        uv.update(names_new)
+        save_user_values(prep["work"], uv)
+        with st.status("Fetching the logos again ...", expanded=True) as status:
+            try:
+                new = prepare(prep["schema_path"], template, website, fetch_web, fixes, status, finalize=False, user_values=uv)
+                new["user_keys"] = prep.get("user_keys", [])
+                write_values(new, values)  # keep everything you typed or edited so far (no LLM run, nothing is lost)
+                st.session_state.update(prep=new, ver=ver + 1)
+                status.update(label="Logos updated", state="complete")
+            except Exception as e:
+                status.update(label=f"Failed: {e}", state="error")
+        st.rerun()
+
+    st.subheader("3. Create the final one-pager")
+    left = [k for k in (x["field"] for x in missing) if k not in values]
+    st.write(f"{len(left)} value(s) are still empty and will show N/A: " + (", ".join(describe(k)[0] for k in left) if left else "none"))
+    confirmed = st.checkbox("I have filled in or confirmed all values and logos", key=f"ok_{ver}")
+    if st.button("Create the final one-pager", type="primary", disabled=not confirmed, key=f"build_{ver}"):
+        with st.spinner("Filling the template and validating ..."):
+            uv = load_user_values(prep["work"])
+            uv.update({k: v for k, v in typed.items()})  # remembered: next run of this company starts with your answers
+            save_user_values(prep["work"], uv)
+            st.session_state["result"] = build(prep, template, values)
+            st.session_state["stage"] = "done"
+        st.rerun()
+
+# ------------------------------------------------------------------ step 3: the finished one-pager
+if prep and stage == "done" and r:
+    s = summarize(r["checks"])
+    st.header(f"3. Final one-pager: {prep['name']}")
+    if st.button("Edit the values again", key="back"):
+        st.session_state.update(stage="review", ver=st.session_state["ver"] + 1)
+        st.rerun()
     c1, c2, c3, c4 = st.columns(4)
     c1.metric("Company", prep["name"])
     c2.metric("✅ Passed", s["PASS"])
     c3.metric("⚠️ Warnings", s["WARN"])
     c4.metric("❌ Failed", s["FAIL"])
-    (st.success if s["ok"] and not (n_empty or n_logo) else st.warning)(
-        f"Validation {'passed' if s['ok'] else 'FAILED'}; {n_empty} empty field(s); {n_logo} logo(s) to check - see the Review tab.")
+    (st.success if s["ok"] else st.error)("Validation passed" if s["ok"] else "Validation FAILED - see the Validation tab")
 
-    t_prev, t_rev, t_val, t_logo, t_data, t_dl = st.tabs(["Preview", "Review and fix", "Validation", "Logos", "Data", "Download"])
+    t_prev, t_val, t_logo, t_data, t_dl = st.tabs(["Preview", "Validation", "Logos", "Data", "Download"])
     with t_prev:
         png = render_png(r["pptx"]) if shutil.which("soffice") or shutil.which("libreoffice") else None
         if png:
@@ -189,50 +309,6 @@ if prep and r:
         else:
             st.image(draw_preview(r["pptx"]))
             st.caption("Approximate preview (install LibreOffice and poppler for the exact one). Open the .pptx for the real result.")
-    with t_rev:
-        st.markdown("**Fields** - edit any value, then rebuild")
-        edited = st.data_editor(rows, hide_index=True, disabled=["field", "source", "status"], use_container_width=True,
-                                key=f"fields_{st.session_state.get('ver', 0)}")
-        edited = list(edited) if isinstance(edited, list) else edited.to_dict("records")
-        st.markdown("**Logos** - fix a website, paste a logo URL or upload the logo")
-        fx_new, shown, cols = {}, set(), st.columns(4)
-        for i, (row, (level, why)) in enumerate(zip(prep["logos"], flags)):
-            with cols[i % 4]:
-                st.image(row["logo_file"], width=150) if row["logo_file"] else st.error("no logo")
-                st.caption(f"{ {'ok': '✅', 'warn': '⚠️', 'missing': '❌'}[level] } **{row['slot']}**  \n{row['name']}  \n{why}")
-                if row["name"] in shown:
-                    continue
-                shown.add(row["name"])
-                with st.expander("Fix", expanded=level != "ok"):
-                    site = st.text_input("Official website", row["website"] or "", key=f"site_{i}")
-                    url = st.text_input("Direct logo image URL", "", key=f"url_{i}")
-                    up = st.file_uploader("or upload the logo", type=["png", "jpg", "jpeg", "webp"], key=f"up_{i}")
-                    fx = {}
-                    if site and site != (row["website"] or ""):
-                        fx["website"] = site
-                    if url:
-                        fx["logo_url"] = url
-                    if up is not None:
-                        fx["logo_path"] = save_manual_logo(prep["work"], row["name"], up.getvalue())
-                    if fx:
-                        fx_new[row["name"]] = fx
-        changed = {x["field"]: x["value"] for x, o in zip(edited, rows) if x["value"] != o["value"]}
-        if st.button("Apply my changes and rebuild", disabled=not (fx_new or changed), key="rebuild"):
-            fixes = load_fixes(prep["work"])
-            for k, v in fx_new.items():
-                fixes[k] = {**fixes.get(k, {}), **v}
-            save_fixes(prep["work"], fixes)
-            with st.status("Rebuilding ...", expanded=True) as status:
-                try:
-                    keep = {x["field"]: x["value"] for x in edited}  # the LLM is not run again: your fields stay as shown
-                    new = prepare(prep["schema_path"], template, website, fetch_web, fixes, status, finalize=False)
-                    st.session_state["prep"] = new
-                    st.session_state["result"] = build(new, template, keep)
-                    st.session_state["ver"] += 1
-                    status.update(label="Rebuilt", state="complete")
-                except Exception as e:
-                    status.update(label=f"Failed: {e}", state="error")
-            st.rerun()
     with t_val:
         group = st.multiselect("Show", ["PASS", "WARN", "FAIL"], default=["WARN", "FAIL"] if s["FAIL"] or s["WARN"] else ["PASS"], key="show")
         st.dataframe([{"": ICON[c.status], "group": c.group, "check": c.name, "detail": c.detail} for c in r["checks"] if c.status in group], hide_index=True)
