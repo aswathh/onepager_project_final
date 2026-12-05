@@ -324,7 +324,11 @@ if prep and stage == "done" and r:
             with st.expander("What was read from the questionnaire"):
                 text = qtxt.read_text(encoding="utf-8")
                 st.write("Labelled answers found word for word:")
-                st.dataframe([{"field": k, "value": v[:200]} for k, v in parse_questionnaire_pairs(text).items()], hide_index=True)
+                try:
+                    found_pairs = json.load(open(qtxt.with_suffix(".pairs.json"), encoding="utf-8"))
+                except Exception:
+                    found_pairs = parse_questionnaire_pairs(text)
+                st.dataframe([{"field": k, "value": v[:200]} for k, v in found_pairs.items()], hide_index=True)
                 st.text_area("Text extracted from the file", text[:6000], height=200)
         st.json(r["schema"], expanded=False)
         notes = prep["notes"] + r["report"].warnings
