@@ -268,8 +268,26 @@ NULL_WORDS = {"", "na", "n/a", "n.a", "n.a.", "none", "null", "nil", "-", "--", 
 
 
 def _label_key(cell: str):
-    k = re.sub(r"\s+", " ", cell.strip().rstrip(":").strip().lower())
-    return QUESTION_LABELS.get(k)
+    """Schema key of a label / question cell, or None. Handles 'Label:', numbering ('1.', 'Q2:'), questions ('What is your annual
+    revenue?') and small spelling differences ('Current AI Frameworks')."""
+    import difflib
+    raw = re.sub(r"\s+", " ", (cell or "").strip())
+    if not raw or len(raw) > 140:
+        return None
+    k = re.sub(r"^(q?\d+\s*[\).:\-]|[a-z]\s*[\).])\s*", "", raw.rstrip(":?").strip().lower()).strip()
+    if k in QUESTION_LABELS:
+        return QUESTION_LABELS[k]
+    if ":" in k:  # 'Label: value' in ONE cell is handled by the inline rule, never as a label-only cell
+        return None
+    if (raw.endswith("?") or (len(k) <= 70 and re.match(r"^(what|which|who|where|how|please|list|describe|provide)\b", k))):
+        for alias in sorted(QUESTION_LABELS, key=len, reverse=True):  # question wording: the longest known label inside it
+            if re.search(r"\b" + re.escape(alias) + r"\b", k):
+                return QUESTION_LABELS[alias]
+    if len(k) <= 40:
+        m = difflib.get_close_matches(k, list(QUESTION_LABELS), n=1, cutoff=0.88)
+        if m:
+            return QUESTION_LABELS[m[0]]
+    return None
 
 
 def _real(v: str):
@@ -279,49 +297,104 @@ def _real(v: str):
     return v
 
 
-def parse_questionnaire_pairs(text: str) -> dict:
-    """Read the questionnaire's own 'Label: | value' table cells and 'Label: value' lines word for word - no LLM, no guessing.
-    A table with 'Training' / 'Inference' columns gives training_hardware, inference_hardware and deployment_type (inference column).
-    -> {"product.models": "Yolo26", ...}; only labels listed in QUESTION_LABELS, 'NA' answers skipped."""
+def questionnaire_rows(qfile=None, text: str = "") -> list[list[str]]:
+    """The questionnaire as rows of cells. pptx / docx are read STRUCTURALLY (real table cells, a line break inside a label
+    can not split a row); every other file (pdf, txt ...) is read from its text, where ' | ' separates table cells."""
+    name = (getattr(qfile, "name", "") or "").lower()
+    data = qfile.getvalue() if qfile is not None and hasattr(qfile, "getvalue") else None
+    clean = lambda s: re.sub(r"\s+", " ", s or "").strip()
+    rows: list[list[str]] = []
+    try:
+        if data and name.endswith(".pptx"):
+            import io
+            from pptx import Presentation
+
+            def walk(shapes):
+                for sh in shapes:
+                    if sh.shape_type == 6:  # group
+                        walk(sh.shapes)
+                    elif getattr(sh, "has_table", False) and sh.has_table:
+                        rows.extend([clean(c.text_frame.text) for c in row.cells] for row in sh.table.rows)
+                    elif getattr(sh, "has_text_frame", False) and sh.has_text_frame:
+                        rows.extend([clean(p.text)] for p in sh.text_frame.paragraphs if clean(p.text))
+            for slide in Presentation(io.BytesIO(data)).slides:
+                walk(slide.shapes)
+        elif data and name.endswith(".docx"):
+            import io
+            from docx import Document
+            doc = Document(io.BytesIO(data))
+            for p in doc.paragraphs:
+                if clean(p.text):
+                    rows.append([clean(p.text)])
+            for t in doc.tables:
+                rows.extend([clean(c.text) for c in row.cells] for row in t.rows)
+    except Exception:
+        rows = []
+    if not rows:
+        for line in (text or "").splitlines():
+            if line.strip():
+                rows.append([c.strip() for c in line.split(" | ")] if " | " in line else [line.strip()])
+    return rows
+
+
+def _parse_rows(rows: list[list[str]]) -> dict:
     out, cols = {}, None
-    for line in (text or "").splitlines():
-        if " | " in line or line.strip().startswith("|"):
-            cells = [c.strip() for c in line.split(" | ")]
-            low = [c.lower() for c in cells]
-            if "training" in low and "inference" in low:  # header row of a Training / Inference table
-                cols = (low.index("training"), low.index("inference"))
+    for n, cells in enumerate(rows):
+        low = [c.lower() for c in cells]
+        if "training" in low and "inference" in low:  # header row of a Training / Inference table
+            cols = (low.index("training"), low.index("inference"))
+            continue
+        for i, c in enumerate(cells):
+            key = _label_key(c) if c else None
+            if not key:
+                # 'Label: value' inside one cell
+                m = re.match(r"^\s*[-*\u2022]?\s*([A-Za-z][A-Za-z /&'()\-]{1,40}?)\s*:\s*(\S.*)$", c or "")
+                k2 = _label_key(m.group(1)) if m else None
+                if k2 and _real(m.group(2)):  # 'Hardware: ...' / 'Deployment type: ...' on one line = the inference side
+                    out.setdefault({"@product.hardware": "product.inference_hardware"}.get(k2, k2.lstrip("@")), _real(m.group(2)))
                 continue
-            for i, c in enumerate(cells):
-                key = _label_key(c) if c else None
-                if not key:
-                    continue
-                if key.startswith("@"):
-                    vals = [(j, v) for j, v in enumerate(cells) if j > i and v.strip() and not _label_key(v)]
-                    tr = inf = None
-                    if cols:  # a value right of (or at) the Inference column is inference, anything left of it is training
-                        for j, v in vals:
-                            if j >= cols[1]:
-                                inf = inf or _real(v)
-                            else:
-                                tr = tr or _real(v)
-                    elif vals:
-                        tr, inf = (_real(vals[0][1]), _real(vals[-1][1])) if len(vals) > 1 else (None, _real(vals[0][1]))
-                    if key == "@product.hardware":
-                        for k2, v2 in (("product.training_hardware", tr), ("product.inference_hardware", inf)):
-                            if v2:
-                                out.setdefault(k2, v2)
-                    elif (inf or tr):
-                        out.setdefault(key[1:], inf or tr)
-                else:
-                    nxt = next((v for v in cells[i + 1:i + 2] if v and not _label_key(v)), None)
-                    if _real(nxt):
-                        out.setdefault(key, _real(nxt))
-        else:
-            m = re.match(r"^\s*[-*\u2022]?\s*([A-Za-z][A-Za-z /&'()\-]{1,40}?)\s*:\s*(\S.*)$", line)
-            key = _label_key(m.group(1)) if m else None
-            if key and not key.startswith("@") and _real(m.group(2)):
-                out.setdefault(key, _real(m.group(2)))
+            vals = [(j, v) for j, v in enumerate(cells) if j > i and v.strip() and not _label_key(v)]
+            if key.startswith("@"):
+                tr = inf = None
+                if cols and len(cells) > 2:  # a value right of (or at) the Inference column is inference, anything left of it is training
+                    for j, v in vals:
+                        if j >= cols[1]:
+                            inf = inf or _real(v)
+                        else:
+                            tr = tr or _real(v)
+                elif vals:
+                    tr, inf = (_real(vals[0][1]), _real(vals[-1][1])) if len(vals) > 1 else (None, _real(vals[0][1]))
+                if key == "@product.hardware":
+                    for k2, v2 in (("product.training_hardware", tr), ("product.inference_hardware", inf)):
+                        if v2:
+                            out.setdefault(k2, v2)
+                elif inf or tr:
+                    out.setdefault(key[1:], inf or tr)
+            else:
+                nxt = next((v for j, v in vals[:1] if j == i + 1 or all(not x.strip() for x in cells[i + 1:j])), None)
+                if nxt is None and not vals and len(cells) == 1 and n + 1 < len(rows):
+                    # label alone in its own paragraph / row: the answer is the next row
+                    nxt = " ".join(x for x in rows[n + 1] if x.strip()) if not any(_label_key(x) for x in rows[n + 1]) else None
+                if _real(nxt):
+                    out.setdefault(key, _real(nxt))
     return out
+
+
+def parse_questionnaire_pairs(text: str, qfile=None) -> dict:
+    """Read the questionnaire's own labelled answers word for word - no LLM, no guessing. Works on real table cells (pptx, docx),
+    on 'Label: value' lines and on question / answer layouts. 'NA' answers are skipped.
+    -> {"product.models": "Yolo26", ...}"""
+    return _parse_rows(questionnaire_rows(qfile, text))
+
+
+def unrecognised_labels(qfile=None, text: str = "", limit: int = 12) -> list[str]:
+    """Cells that look like a label or question (end with ':' or '?') but match no known label: shown when too few answers are found."""
+    seen = []
+    for cells in questionnaire_rows(qfile, text):
+        for c in cells:
+            if c and len(c) <= 90 and c.rstrip().endswith((":", "?")) and not _label_key(c) and c not in seen:
+                seen.append(c)
+    return seen[:limit]
 
 
 def questionnaire_pairs_as_schema(pairs: dict) -> dict:
@@ -349,7 +422,7 @@ def find_official_site(company: str, website: str = "", log=print) -> str | None
     return urlparse(site).netloc.lower().removeprefix("www.") if site else None
 
 
-def run_search_and_extract(company: str, product: str, questionnaire_text: str, log, saved=(), website: str = "") -> dict:
+def run_search_and_extract(company: str, product: str, questionnaire_text: str, log, saved=(), website: str = "", pairs: dict | None = None) -> dict:
     # imported here so the UI starts even before the heavy dependencies are needed
     from crawling.crawl4ai_extractor import crawl_search_results
     from crawling.text_chunker import chunk_crawled_pages
@@ -374,7 +447,7 @@ def run_search_and_extract(company: str, product: str, questionnaire_text: str, 
 
     sources = []
     if questionnaire_text.strip():
-        pairs = parse_questionnaire_pairs(questionnaire_text)
+        pairs = parse_questionnaire_pairs(questionnaire_text) if pairs is None else pairs
         log(f"1. Questionnaire: {len(pairs)} labelled answers read word for word ({', '.join(sorted(pairs))})")
         sources.append(("questionnaire", questionnaire_pairs_as_schema(pairs)))
         log("   LLM is reading the rest of the questionnaire ...")
@@ -448,14 +521,19 @@ def build_schema(company: str, product: str, qfile, out_root, log, force: bool =
     qtext = questionnaire_text_of(qfile)
     (out_root / "auto").mkdir(parents=True, exist_ok=True)
     qpath = out_root / "auto" / f"{_norm(company)}.questionnaire.txt"
-    if qtext.strip():
+    pairs = None
+    if qtext.strip() or qfile is not None:
+        pairs = parse_questionnaire_pairs(qtext, qfile)
         qpath.write_text(qtext, encoding="utf-8")  # what was really read from the uploaded file (shown in the app's Data tab)
-        if len(parse_questionnaire_pairs(qtext)) < 3:
-            log(f"   WARNING: only {len(parse_questionnaire_pairs(qtext))} labelled answers found in {len(qtext)} characters of questionnaire text - "
-                "check the 'What was read from the questionnaire' box in the Data tab")
+        json.dump(pairs, open(qpath.with_suffix(".pairs.json"), "w", encoding="utf-8"), indent=1, ensure_ascii=False)
+        if len(pairs) < 3:
+            seen = unrecognised_labels(qfile, qtext)
+            log(f"   WARNING: only {len(pairs)} labelled answers found in {len(qtext)} characters of questionnaire text. "
+                + (f"Labels seen but not recognised: {seen}. " if seen else "No label-like cells ('Something:') were found. ")
+                + "The LLM will still read the text; add the missing wording to QUESTION_LABELS in run_onepager.py.")
     elif qpath.exists():
         qpath.unlink()
-    data, origin = run_search_and_extract(company, product, qtext, log, saved, website)
+    data, origin = run_search_and_extract(company, product, qtext, log, saved, website, pairs)
     (out_root / "auto").mkdir(parents=True, exist_ok=True)
     json.dump(origin, open(out_root / "auto" / f"{_norm(company)}.sources.json", "w", encoding="utf-8"), indent=1)
     p = out_root / "auto" / f"{_norm(company)}.json"
