@@ -126,7 +126,7 @@ def prepare(schema_path: Path, template: Path, website: str, fetch_web: bool, fi
     src = schema_with_rows(schema_path, out_pptx.parent, user_values or {})  # partner / customer names you typed come first
     prep = prepare_pipeline(src, template, out_pptx, mapping=mapping, company_website=website or None,
                             fetch=http_get if fetch_web else _offline, fixes=fixes, finalize=finalize,
-                            log=lambda m: status.write(m) if m.startswith(("STEP", "LLM")) else None)
+                            log=lambda m: status.write(m) if m.startswith(("STEP", "LLM", "  ")) else None)
     return {**prep, "name": name, "schema_path": schema_path, "work": out_pptx.parent}
 
 
@@ -145,6 +145,21 @@ def build(prep: dict, template: Path, values: dict | None):
     built = build_pipeline(prep["final"], template, prep["out_pptx"], mapping=prep["mapping"])
     checks = validate_onepager(prep["out_pptx"], data, prep["mapping"]) + placement_checks(prep["out_pptx"], data, prep["mapping"])
     return {"report": built["report"], "checks": checks, "schema": data, "pptx": prep["out_pptx"]}
+
+
+def apply_logo_changes(prep: dict, template: Path, website: str, fetch_web: bool, values: dict, names_new: dict, fx_new: dict, status):
+    """Names typed for partners / customers / competitors and logo fixes: save them, fetch the logos again, keep every typed value."""
+    fixes = load_fixes(prep["work"])
+    for k, v in fx_new.items():
+        fixes[k] = {**fixes.get(k, {}), **v}
+    save_fixes(prep["work"], fixes)
+    uv = load_user_values(prep["work"])
+    uv.update(names_new)
+    save_user_values(prep["work"], uv)
+    new = prepare(prep["schema_path"], template, website, fetch_web, fixes, status, finalize=False, user_values=uv)
+    new["user_keys"] = prep.get("user_keys", [])
+    write_values(new, values)  # the LLM is not run again; everything you typed so far is kept
+    return new
 
 
 # ------------------------------------------------------------------ page
@@ -277,24 +292,22 @@ if prep and stage == "review":
                             fx["logo_path"] = save_manual_logo(prep["work"], row["name"], up.getvalue())
                         if fx:
                             fx_new[row["name"]] = fx
-            if st.button("Apply names and logo fixes (fetch the logos again)", disabled=not (names_new or fx_new), key=f"refix_{ver}"):
-                fixes = load_fixes(prep["work"])
-                for k, v in fx_new.items():
-                    fixes[k] = {**fixes.get(k, {}), **v}
-                save_fixes(prep["work"], fixes)
-                uv = load_user_values(prep["work"])
-                uv.update(names_new)
-                save_user_values(prep["work"], uv)
-                with st.status("Fetching the logos again ...", expanded=True) as status:
+            sig = json.dumps([names_new, fx_new], sort_keys=True)
+            st.caption("Logos are fetched automatically as soon as you change a name or fix a logo.")
+            if st.button("Fetch the logos again", disabled=not (names_new or fx_new), key=f"refix_{ver}"):
+                st.session_state["last_sig"] = None  # retry the same change
+            if (names_new or fx_new) and sig != st.session_state.get("last_sig"):
+                st.session_state["last_sig"] = sig
+                with st.status("Fetching the logos for your changes ...", expanded=True) as status:
                     try:
-                        new = prepare(prep["schema_path"], template, website, fetch_web, fixes, status, finalize=False, user_values=uv)
-                        new["user_keys"] = prep.get("user_keys", [])
-                        write_values(new, values)  # everything you typed so far is kept (the LLM is not run again)
-                        st.session_state.update(prep=new, ver=ver + 1)
+                        new = apply_logo_changes(prep, template, website, fetch_web, values, names_new, fx_new, status)
                         status.update(label="Logos updated", state="complete")
-                    except Exception as e:
+                        st.session_state.update(prep=new, ver=ver + 1)
+                        st.rerun()
+                    except Exception as e:  # keep the message on screen (no rerun after a failure)
+                        if type(e).__name__ in ("RerunException", "StopException"):
+                            raise
                         status.update(label=f"Failed: {e}", state="error")
-                st.rerun()
 
     with left:
         st.subheader("Preview of the one-pager (draft)")
