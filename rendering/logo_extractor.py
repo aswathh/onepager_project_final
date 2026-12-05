@@ -690,6 +690,9 @@ def _page_points(f: dict, full: str, core: str) -> tuple[int, str]:
         pts, why = 2, ["site name contains it"]
     if has(f["title"]):
         pts, why = max(pts, 2), why + ["title"]
+    seg = re.split(r"\s*[|\-\u2013\u2014:.,]\s*", (f["title"] or "").strip())[0]  # 'Amazon.com. Spend less' -> 'Amazon'
+    if seg and norm(seg) in variants:
+        pts, why = max(pts, 3), why + ["title is the name"]
     extra = sum(1 for t in (f["h1"], f["desc"], f["copyright"]) if has(t))
     pts += min(extra, 2)
     if extra:
@@ -723,7 +726,9 @@ def _check_site(host: str, source: str, name: str, fetch: Fetcher, ai: bool = Tr
     f = _facts(html)
     pts, why = _page_points(f, full, core)
     hits = len(AI_WORDS.findall(" ".join([f["title"], f["desc"], f["h1"], f["text"][:6000]])))
-    ai_pt = (1 if hits >= 3 else (-1 if hits == 0 else 0)) if ai else 0
+    ai_pt = 0
+    if ai:  # a page without any AI wording is accepted only when its title is exactly the company name (Google, Amazon ...)
+        ai_pt = 1 if hits >= 3 else ((-1 if "title is the name" in why else -2) if hits == 0 else 0)
     score = grade + pts + ai_pt
     ok = (grade >= 1 and pts >= 2 and score >= 5) or (source == "wikidata" and pts >= 2 and score >= 3)
     if not ok:
@@ -828,11 +833,13 @@ def run_batch(schema_path, out_path, logo_dir="logos", company_website=None, dom
 
     # ---- resolve websites (parallel; each distinct name once)
     names = {s["entry"]["name"] for s in slots if not s["entry"].get("website") and not s["entry"].get("logo_url") and not s["entry"].get("logo_path")}
+    # partners and customers can be ANY company (Google, Amazon, a bank ...): only the company itself and its competitors must look like AI / tech
+    ai_names = {n for n in names if all(sl["row"] in ("company_logo", "competitors") for sl in slots if sl["entry"]["name"] == n)}
     sites_file = cache / "websites.json"  # step 1 results are remembered, so a re-run uses the same websites
     known = json.load(open(sites_file, encoding="utf-8")) if sites_file.exists() else {}
     todo = sorted(n for n in names if norm(n) not in known)
     with ThreadPoolExecutor(max_workers=3) as pool:
-        for n, r in zip(todo, pool.map(lambda n: resolve_website(n, fetch, overrides), todo)):
+        for n, r in zip(todo, pool.map(lambda n: resolve_website(n, fetch, overrides, ai=n in ai_names), todo)):
             if r[0]:
                 known[norm(n)] = list(r)
     cache.mkdir(parents=True, exist_ok=True)
