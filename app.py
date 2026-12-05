@@ -8,6 +8,7 @@ gaps -> merge -> logos from the OFFICIAL websites -> combined json -> LLM -> fin
 """
 from __future__ import annotations
 
+import hashlib
 import io
 import json
 import shutil
@@ -188,12 +189,31 @@ if st.button("1. Collect the data", type="primary", disabled=not (company and te
 
 prep, stage, r = st.session_state.get("prep"), st.session_state.get("stage"), st.session_state.get("result")
 
-# ------------------------------------------------------------------ step 2: human in the loop (nothing is built yet)
+# ------------------------------------------------------------------ step 2: preview, edit, confirm (nothing is final yet)
+def draft_preview(prep: dict, template: Path, values: dict):
+    """Fill a DRAFT slide from the current values (the real files are untouched) and return it as an image."""
+    data = json.load(open(prep["final"], encoding="utf-8"))
+    for k, v in values.items():
+        set_path(data, k, v)
+    key = hashlib.md5(json.dumps(data, sort_keys=True, ensure_ascii=False).encode()).hexdigest()
+    cache = st.session_state.setdefault("draft_cache", {})
+    if key in cache:
+        return cache[key]
+    dj, dp = prep["work"] / "_draft.json", prep["work"] / "_draft.pptx"
+    json.dump(data, open(dj, "w", encoding="utf-8"), indent=2, ensure_ascii=False)
+    build_pipeline(dj, template, dp, mapping=prep["mapping"])
+    png = render_png(dp) if shutil.which("soffice") or shutil.which("libreoffice") else None
+    img = Image.open(png).copy() if png else draw_preview(dp)
+    cache.clear()
+    cache[key] = img
+    return img
+
+
 if prep and stage == "review":
     ver = st.session_state["ver"]
-    st.header(f"2. Review and complete: {prep['name']}")
-    st.info("The slide is NOT built yet. Please fill in the missing values and correct anything that is wrong. "
-            "A value you leave empty will be shown as N/A on the slide.")
+    st.header(f"2. Preview and complete: {prep['name']}")
+    st.info("This is a DRAFT of your one-pager. Boxes marked N/A are still empty: fill them in on the right. Change anything that is wrong. "
+            "The preview on the left updates when you press Enter or click outside the box. When it looks right, press Confirm at the bottom.")
     final = json.load(open(prep["final"], encoding="utf-8"))
     try:
         origin = json.load(open(prep["schema_path"].with_suffix(".sources.json"), encoding="utf-8"))
@@ -201,87 +221,96 @@ if prep and stage == "review":
         origin = {}
     origin.update({k: "you (saved earlier)" for k in prep.get("user_keys", [])})
     rows = field_rows(final, prep["mapping"], origin)
-    missing, found = [x for x in rows if not x["value"]], [x for x in rows if x["value"]]
-    values, typed = {}, {}  # values = everything the form holds now, typed = what the user changed or added
+    left, right = st.columns([5, 4], gap="large")
+    values, typed = {}, {}
 
-    st.subheader(f"A. Missing information ({len(missing)})")
-    if not missing:
-        st.success("Nothing is missing.")
-    for x in missing:
-        label, hint = describe(x["field"])
-        v = st.text_input(label, key=f"miss_{ver}_{x['field']}", placeholder="type the value, or leave empty to show N/A", help=hint or None)
-        if v.strip():
-            values[x["field"]] = typed[x["field"]] = v.strip()
+    with right:
+        n_missing = sum(1 for x in rows if not x["value"])
+        st.markdown(f"**{n_missing} value(s) missing** (marked with a red cross). Fill them in or leave them empty to show N/A.")
+        for title, sec in (("Company", "company"), ("Product", "product")):
+            group = [x for x in rows if x["field"].startswith(sec + ".")]
+            with st.expander(f"{title} ({sum(1 for x in group if not x['value'])} missing)", expanded=True):
+                for x in sorted(group, key=lambda x: bool(x["value"])):  # missing ones first
+                    label, hint = describe(x["field"])
+                    help_ = " ".join(p for p in (("Source: " + x["source"]) if x["source"] else "", hint) if p) or None
+                    shown = ("❌ " if not x["value"] else "") + label
+                    kw = dict(key=f"fld_{ver}_{x['field']}", help=help_)
+                    if len(x["value"]) > 70 or x["field"].endswith(("overview", "description")):
+                        v = st.text_area(shown, x["value"], height=110, **kw)
+                    else:
+                        v = st.text_input(shown, x["value"], **kw)
+                    values[x["field"]] = v.strip()
+                    if v.strip() != x["value"].strip():
+                        typed[x["field"]] = v.strip()
 
-    st.subheader(f"B. Found values ({len(found)}) - edit anything that is wrong")
-    if found:
-        edited = st.data_editor([{**x, "field": describe(x["field"])[0], "key": x["field"]} for x in found], hide_index=True,
-                                disabled=["field", "key", "source", "status"], use_container_width=True, key=f"found_{ver}",
-                                column_config={"key": None, "status": None, "value": st.column_config.TextColumn("value (editable)", width="large")})
-        edited = list(edited) if isinstance(edited, list) else edited.to_dict("records")
-        for x, o in zip(edited, found):
-            values[o["field"]] = x["value"]
-            if (x["value"] or "") != o["value"]:
-                typed[o["field"]] = (x["value"] or "").strip()
+        names_new, fx_new = {}, {}
+        with st.expander("Partners, customers, competitors and logos", expanded=True):
+            st.caption("Names separated by commas. Every logo is fetched from that company's official website.")
+            for key in ROW_KEYS:
+                label = {"company.gtm_partners": "GTM partners", "company.key_customers": "Key customers", "company.competitors": "Main competitors"}[key]
+                cur = current_names(final, key)
+                t = st.text_input(("❌ " if not cur else "") + label, cur, key=f"rows_{ver}_{key}")
+                if t.strip() != cur.strip():
+                    names_new[key] = t.strip()
+            flags = [logo_flag(x) for x in prep["logos"]]
+            shown_names, cols = set(), st.columns(3)
+            for i, (row, (level, why)) in enumerate(zip(prep["logos"], flags)):
+                with cols[i % 3]:
+                    if row["logo_file"]:
+                        st.image(row["logo_file"], width=110)
+                    else:
+                        st.error("no logo")
+                    st.caption(f"{ {'ok': '✅', 'warn': '⚠️', 'missing': '❌'}[level] } **{row['name']}**  \n{why}")
+                    if row["name"] in shown_names:
+                        continue
+                    shown_names.add(row["name"])
+                    with st.expander("Fix", expanded=False):
+                        site = st.text_input("Official website", row["website"] or "", key=f"site_{ver}_{i}")
+                        url = st.text_input("Direct logo image URL", "", key=f"url_{ver}_{i}")
+                        up = st.file_uploader("or upload the logo", type=["png", "jpg", "jpeg", "webp"], key=f"up_{ver}_{i}")
+                        fx = {}
+                        if site and site != (row["website"] or ""):
+                            fx["website"] = site
+                        if url:
+                            fx["logo_url"] = url
+                        if up is not None:
+                            fx["logo_path"] = save_manual_logo(prep["work"], row["name"], up.getvalue())
+                        if fx:
+                            fx_new[row["name"]] = fx
+            if st.button("Apply names and logo fixes (fetch the logos again)", disabled=not (names_new or fx_new), key=f"refix_{ver}"):
+                fixes = load_fixes(prep["work"])
+                for k, v in fx_new.items():
+                    fixes[k] = {**fixes.get(k, {}), **v}
+                save_fixes(prep["work"], fixes)
+                uv = load_user_values(prep["work"])
+                uv.update(names_new)
+                save_user_values(prep["work"], uv)
+                with st.status("Fetching the logos again ...", expanded=True) as status:
+                    try:
+                        new = prepare(prep["schema_path"], template, website, fetch_web, fixes, status, finalize=False, user_values=uv)
+                        new["user_keys"] = prep.get("user_keys", [])
+                        write_values(new, values)  # everything you typed so far is kept (the LLM is not run again)
+                        st.session_state.update(prep=new, ver=ver + 1)
+                        status.update(label="Logos updated", state="complete")
+                    except Exception as e:
+                        status.update(label=f"Failed: {e}", state="error")
+                st.rerun()
 
-    st.subheader("C. Partners, customers, competitors and logos")
-    st.caption("Type the company names separated by commas. Every logo is fetched from that company's official website.")
-    names_new = {}
-    for key in ROW_KEYS:
-        label = {"company.gtm_partners": "GTM partners", "company.key_customers": "Key customers", "company.competitors": "Main competitors"}[key]
-        cur = current_names(final, key)
-        t = st.text_input(label + " (names separated by commas)", cur, key=f"rows_{ver}_{key}")
-        if t.strip() != cur.strip():
-            names_new[key] = t.strip()
-    flags = [logo_flag(x) for x in prep["logos"]]
-    fx_new, shown, cols = {}, set(), st.columns(4)
-    for i, (row, (level, why)) in enumerate(zip(prep["logos"], flags)):
-        with cols[i % 4]:
-            st.image(row["logo_file"], width=150) if row["logo_file"] else st.error("no logo")
-            st.caption(f"{ {'ok': '✅', 'warn': '⚠️', 'missing': '❌'}[level] } **{row['slot']}**  \n{row['name']}  \n{why}")
-            if row["name"] in shown:
-                continue
-            shown.add(row["name"])
-            with st.expander("Fix", expanded=level != "ok"):
-                site = st.text_input("Official website", row["website"] or "", key=f"site_{ver}_{i}")
-                url = st.text_input("Direct logo image URL", "", key=f"url_{ver}_{i}")
-                up = st.file_uploader("or upload the logo", type=["png", "jpg", "jpeg", "webp"], key=f"up_{ver}_{i}")
-                fx = {}
-                if site and site != (row["website"] or ""):
-                    fx["website"] = site
-                if url:
-                    fx["logo_url"] = url
-                if up is not None:
-                    fx["logo_path"] = save_manual_logo(prep["work"], row["name"], up.getvalue())
-                if fx:
-                    fx_new[row["name"]] = fx
-    if st.button("Apply company names and logo fixes (fetch the logos again)", disabled=not (names_new or fx_new), key=f"refix_{ver}"):
-        fixes = load_fixes(prep["work"])
-        for k, v in fx_new.items():
-            fixes[k] = {**fixes.get(k, {}), **v}
-        save_fixes(prep["work"], fixes)
-        uv = load_user_values(prep["work"])
-        uv.update(names_new)
-        save_user_values(prep["work"], uv)
-        with st.status("Fetching the logos again ...", expanded=True) as status:
-            try:
-                new = prepare(prep["schema_path"], template, website, fetch_web, fixes, status, finalize=False, user_values=uv)
-                new["user_keys"] = prep.get("user_keys", [])
-                write_values(new, values)  # keep everything you typed or edited so far (no LLM run, nothing is lost)
-                st.session_state.update(prep=new, ver=ver + 1)
-                status.update(label="Logos updated", state="complete")
-            except Exception as e:
-                status.update(label=f"Failed: {e}", state="error")
-        st.rerun()
+    with left:
+        st.subheader("Preview of the one-pager (draft)")
+        try:
+            st.image(draft_preview(prep, template, values), use_container_width=True)
+            st.caption("Approximate drawing. Install LibreOffice for an exact preview. The final .pptx is created when you confirm.")
+        except Exception as e:
+            st.warning(f"Could not draw the preview: {e}")
 
-    st.subheader("3. Create the final one-pager")
-    left = [k for k in (x["field"] for x in missing) if k not in values]
-    st.write(f"{len(left)} value(s) are still empty and will show N/A: " + (", ".join(describe(k)[0] for k in left) if left else "none"))
-    confirmed = st.checkbox("I have filled in or confirmed all values and logos", key=f"ok_{ver}")
-    if st.button("Create the final one-pager", type="primary", disabled=not confirmed, key=f"build_{ver}"):
-        with st.spinner("Filling the template and validating ..."):
+    st.divider()
+    still = [describe(k)[0] for k, v in values.items() if not v]
+    st.write(f"{len(still)} value(s) are still empty and will show N/A" + (": " + ", ".join(still) if still else "."))
+    if st.button("Confirm and create the final one-pager", type="primary", key=f"build_{ver}"):
+        with st.spinner("Creating the final one-pager and validating ..."):
             uv = load_user_values(prep["work"])
-            uv.update({k: v for k, v in typed.items()})  # remembered: next run of this company starts with your answers
+            uv.update(typed)  # remembered: the next run of this company starts with your answers
             save_user_values(prep["work"], uv)
             st.session_state["result"] = build(prep, template, values)
             st.session_state["stage"] = "done"
@@ -316,7 +345,10 @@ if prep and stage == "done" and r:
         cols = st.columns(4)
         for i, row in enumerate(prep["logos"]):
             with cols[i % 4]:
-                st.image(row["logo_file"], width=140) if row["logo_file"] else st.error("no logo")
+                if row["logo_file"]:
+                    st.image(row["logo_file"], width=140)
+                else:
+                    st.error("no logo")
                 st.caption(f"**{row['slot']}**  \n{row['name']}  \n{row['website'] or '-'} ({row['website_from']})  \n{row['note']}")
     with t_data:
         qtxt = prep["schema_path"].with_suffix(".questionnaire.txt")
