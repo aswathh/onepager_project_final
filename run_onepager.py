@@ -113,15 +113,55 @@ def template_fields(mapping: dict) -> list[str]:
     return keys
 
 
+def is_blank(v) -> bool:
+    """True for an empty value and for 'N/A', 'unknown', 'not applicable' ... : the user is asked to fill these in."""
+    return v in (None, "", [], {}) or (isinstance(v, str) and _real(v) is None)
+
+
+ROW_KEYS = ("company.gtm_partners", "company.key_customers", "company.competitors")
+
+
+def current_names(data: dict, key: str) -> str:
+    """Names of a partner / customer / competitor row as 'A, B, C' (the row can be a string or a list of entries)."""
+    v = get_path(data, key)
+    if isinstance(v, list):
+        return ", ".join(str(e.get("name") if isinstance(e, dict) else e) for e in v if e)
+    return v or ""
+
+
 def field_rows(data: dict, mapping: dict, origin: dict | None = None) -> list[dict]:
     rows = []
     for k in template_fields(mapping):
         v = get_path(data, k)
         if isinstance(v, (list, dict)):  # partner / customer / competitor rows are reviewed as logos
             continue
-        rows.append({"field": k, "value": v or "", "source": (origin or {}).get(k, "") if v else "",
-                     "status": "✅" if v else "❌ empty (N/A on the slide)"})
+        blank = is_blank(v)
+        rows.append({"field": k, "value": "" if blank else v, "source": "" if blank else (origin or {}).get(k, ""),
+                     "status": "❌ empty (N/A on the slide)" if blank else "✅"})
     return rows
+
+
+def load_user_values(work: Path) -> dict:
+    """Answers typed by the user in the review step; reused on the next run of the same company."""
+    f = Path(work) / "user_values.json"
+    return json.load(open(f, encoding="utf-8")) if f.exists() else {}
+
+
+def save_user_values(work: Path, values: dict):
+    json.dump(values, open(Path(work) / "user_values.json", "w", encoding="utf-8"), indent=1, ensure_ascii=False)
+
+
+def schema_with_rows(schema_path: Path, work: Path, user_values: dict) -> Path:
+    """Partner / customer / competitor names typed by the user must exist BEFORE the logo step: write them into a copy of the schema."""
+    rows = {k: v for k, v in user_values.items() if k in ROW_KEYS and v}
+    if not rows:
+        return Path(schema_path)
+    data = json.load(open(schema_path, encoding="utf-8"))
+    for k, v in rows.items():
+        set_path(data, k, v)
+    p = Path(work) / "_schema_with_your_names.json"
+    json.dump(data, open(p, "w", encoding="utf-8"), indent=2, ensure_ascii=False)
+    return p
 
 
 def logo_flag(row: dict) -> tuple[str, str]:
@@ -223,7 +263,8 @@ QUESTION_LABELS = {
     "main competitors": "company.competitors", "competitors": "company.competitors", "key customers": "company.key_customers",
     "gtm partners": "company.gtm_partners", "partners": "company.gtm_partners",
 }
-NULL_WORDS = {"", "na", "n/a", "none", "null", "nil", "-", "--", "tbd", "not applicable", "not available", "unknown"}
+NULL_WORDS = {"", "na", "n/a", "n.a", "n.a.", "none", "null", "nil", "-", "--", "tbd", "not applicable", "not available", "unknown",
+              "not specified", "not provided", "not found"}
 
 
 def _label_key(cell: str):
