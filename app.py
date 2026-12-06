@@ -147,10 +147,16 @@ def build(prep: dict, template: Path, values: dict | None):
     return {"report": built["report"], "checks": checks, "schema": data, "pptx": prep["out_pptx"]}
 
 
-def logo_report(prep: dict, names_new: dict, fx_new: dict) -> list:
+def logo_report(prep: dict, names_new: dict, fx_new: dict, before: dict | None = None) -> list:
     """What happened to the names / fixes the user just gave (kept on screen until the next change)."""
-    wanted = [n.strip() for v in names_new.values() for n in v.split(",") if n.strip()]
+    labels = {"company.gtm_partners": "GTM partners", "company.key_customers": "Key customers", "company.competitors": "Main competitors"}
     lines = []
+    for k, typed_names in names_new.items():  # names the user removed
+        now = {n.strip().lower() for n in typed_names.split(",") if n.strip()}
+        gone = [n.strip() for n in (before or {}).get(k, "").split(",") if n.strip() and n.strip().lower() not in now]
+        if gone:
+            lines.append(f"✅ Removed from {labels[k]}: {', '.join(gone)}" + (" (the row is now empty)" if not now else ""))
+    wanted = [n.strip() for v in names_new.values() for n in v.split(",") if n.strip()]
     for row in prep["logos"]:
         if row["name"] in wanted or row["name"] in fx_new:
             if row["logo_file"]:
@@ -158,7 +164,7 @@ def logo_report(prep: dict, names_new: dict, fx_new: dict) -> list:
             elif row["website"]:
                 lines.append(f"❌ {row['slot']}: {row['name']} - website {row['website']}, but no logo could be read (use Fix: logo URL or upload)")
             else:
-                lines.append(f"❌ {row['slot']}: {row['name']} - no verified official website (use Fix: type the website)")
+                lines.append(f"❌ {row['slot']}: {row['name']} - no verified official website (use Fix: type the website or a hint)")
     got = {r["name"] for r in prep["logos"]}
     lines += [f"❌ {n}: not accepted as a company name" for n in wanted if n not in got]
     return lines
@@ -277,7 +283,7 @@ if prep and stage == "review":
 
         names_new, fx_new = {}, {}
         with st.expander("Partners, customers, competitors and logos", expanded=True):
-            st.caption("Names separated by commas. Every logo is fetched from that company's official website.")
+            st.caption("Names separated by commas. Add or remove names and the logos change automatically. Every logo is fetched from that company's official website.")
             for key in ROW_KEYS:
                 label = {"company.gtm_partners": "GTM partners", "company.key_customers": "Key customers", "company.competitors": "Main competitors"}[key]
                 cur = current_names(final, key)
@@ -323,9 +329,10 @@ if prep and stage == "review":
             if pending and sig != st.session_state.get("last_sig"):
                 with st.status("Fetching the logos for your changes ... (do not click anything until it is done)", expanded=True) as status:
                     try:
+                        before = {k: current_names(final, k) for k in ROW_KEYS}
                         new = apply_logo_changes(prep, template, website, fetch_web, values, names_new, fx_new, status)
                         status.update(label="Logos updated", state="complete")
-                        st.session_state.update(prep=new, ver=ver + 1, last_sig=None, apply_report=logo_report(new, names_new, fx_new))
+                        st.session_state.update(prep=new, ver=ver + 1, last_sig=None, apply_report=logo_report(new, names_new, fx_new, before))
                         st.rerun()
                     except Exception as e:  # keep the message on screen (no rerun after a failure)
                         if type(e).__name__ in ("RerunException", "StopException"):
