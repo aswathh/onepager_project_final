@@ -720,7 +720,7 @@ def _check_site(host: str, source: str, name: str, fetch: Fetcher, ai: bool = Tr
         except Exception:
             html = None
     if html is None:  # homepage unreadable: only an exact domain match from a trusted source passes
-        if grade == 3 and source in ("wikidata", "web search"):
+        if grade == 3 and source in ("wikidata", "web search", "company site"):
             return f"https://{host}", f"{source}; domain equals the name, homepage unreadable", None, 3
         return None
     f = _facts(html)
@@ -742,17 +742,41 @@ def homepage_matches(domain: str, name: str, fetch: Fetcher) -> Optional[bool]:
     return None if (r and r[2] is None) else bool(r)
 
 
-def _search_hosts(name: str, ai: bool) -> list[str]:
+_SEARCH_FAILS = 0  # consecutive failed web searches in this batch; after 2 the search is skipped (blocked / rate-limited network)
+
+
+def _web_search(q: str, max_results: int = 8) -> list[dict]:
+    """Web search through several engines (one may be blocked while another works). -> [{'domain', 'url', 'title'}]"""
     try:
-        from search.ddgs_search import search_web
+        from ddgs import DDGS
     except Exception:
-        return []
-    hosts: list[str] = []
-    for q in ([f'"{name}" official website', f"{name} AI company"] if ai else [f'"{name}" official website']):
+        DDGS = None
+    if DDGS is None:
+        from search.ddgs_search import search_web
+        return search_web(q, max_results=max_results)
+    for backend in ("auto", "bing", "brave"):
         try:
-            results = search_web(q, max_results=8)
+            with DDGS(timeout=6) as d:
+                res = list(d.text(q, max_results=max_results, backend=backend))
         except Exception:
             continue
+        if res:
+            return [{"url": r.get("href") or r.get("url", ""), "domain": domain_of(r.get("href") or r.get("url", "")), "title": r.get("title", "")} for r in res]
+    return []
+
+
+def _search_hosts(queries: list[str]) -> list[str]:
+    """Candidate hosts from the results of these queries (social sites, directories and news sites are dropped)."""
+    global _SEARCH_FAILS
+    hosts: list[str] = []
+    for q in queries:
+        if _SEARCH_FAILS >= 2:
+            break
+        try:
+            results = _web_search(q)
+        except Exception:
+            results = []
+        _SEARCH_FAILS = 0 if results else _SEARCH_FAILS + 1
         for r in results or []:
             h = (r.get("domain") or domain_of(r.get("url", ""))).lower().removeprefix("www.")
             if h and not _blocked(h) and h not in hosts:
@@ -760,40 +784,113 @@ def _search_hosts(name: str, ai: bool) -> list[str]:
     return hosts
 
 
-def resolve_website(name: str, fetch: Fetcher, overrides: dict[str, str], ai: bool = True) -> tuple[Optional[str], str, Optional[bool]]:
+def _site_links(site: str, fetch: Fetcher) -> list[tuple[str, str]]:
+    """Outgoing links of the company's OWN website (home, customers, partners, clients, case studies ...): (visible text + alt text, host).
+    Customers and partners of small companies are usually named and linked there."""
+    out, base = [], domain_of(site).removeprefix("www.")
+    for path in ("", "/customers", "/partners", "/clients", "/case-studies", "/about", "/company", "/our-customers", "/ecosystem"):
+        try:
+            html = fetch(site.rstrip("/") + path).decode("utf-8", "ignore")
+        except Exception:
+            continue
+        for m in re.finditer(r'<a\b[^>]*href=["\'](https?://[^"\']+)["\'][^>]*>(.*?)</a>', html, re.I | re.S):
+            host = domain_of(m.group(1)).lower().removeprefix("www.")
+            if not host or host == base or _blocked(host):
+                continue
+            label = re.sub(r"<[^>]+>", " ", m.group(2)) + " " + " ".join(re.findall(r'(?:alt|title|aria-label)=["\']([^"\']+)', m.group(0)))
+            out.append((norm(label), host))
+    return out
+
+
+def _guess_hosts(name: str, ai: bool) -> list[str]:
+    words = re.findall(r"[a-z0-9]+", name.lower())
+    full, core = _variants(name)
+    bases = []
+    for b in (full, core, "-".join(words), "".join(words[:-1]) if len(words) > 2 else ""):
+        if b and len(b) >= 3 and b not in bases:
+            bases.append(b)
+    tlds = ("ai", "com", "io", "co", "net", "org", "tech", "app", "dev", "cloud", "world", "in", "co.uk", "de", "eu", "systems") if ai else \
+           ("com", "ai", "io", "co", "net", "org", "in", "co.uk", "de", "eu", "tech", "app", "cloud", "world")
+    hosts = [f"{b}.{t}" for b in bases for t in tlds]
+    hosts += [f"{p}{bases[0]}{q}.com" for p, q in (("get", ""), ("", "hq"), ("try", ""), ("", "app"), ("use", ""))] if bases else []
+    return hosts[:44]
+
+
+def resolve_website(name: str, fetch: Fetcher, overrides: dict[str, str], ai: bool = True, hint: str = "", context: str = "",
+                    site_links: Optional[list] = None) -> tuple[Optional[str], str, Optional[bool]]:
     """STEP 1 of every logo (and of the research step): the OFFICIAL website of a company, under the strict policy above.
-    Sources: your company_domains.json (trusted) -> Wikidata website -> web search results -> guessed domains.
+    It LOOPS through rounds until one passes the strict check, so small (tier 3 / tier 4) companies are found too:
+      0 your company_domains.json (trusted)       1 links on the main company's own website (its customers / partners page)
+      2 Wikidata                                   3 web search: official website
+      4 web search with your hint / the sector     5 web search: about / contact
+      6 guessed domains (name variants x many endings)
     -> (website, how, verified). verified True = domain and homepage match; None = domain equals the name but the homepage
-    could not be read; (None, 'not found ...', None) = nothing passed, enter the website yourself."""
+    could not be read; (None, 'not found after: ...', None) = nothing passed, type the website (and a hint) in the Fix box."""
+    import time
     if norm(name) in overrides:
         return overrides[norm(name)], "override", True
     full, core = _variants(name)
-    cands: list[tuple[str, str]] = []
-    wd = wikidata_lookup(name, fetch)
-    if wd and wd.get("website"):
-        cands.append((domain_of(wd["website"]).removeprefix("www."), "wikidata"))
-    cands += [(h, "web search") for h in _search_hosts(name, ai)]
-    cands = [c for c in cands if c[1] == "wikidata" or _domain_grade(c[0], full, core) >= 1]  # unrelated domains are never even opened
-    best, tried = None, set()
-    for host, src in cands[:8]:
+    tried: set = set()
+    best = None
+
+    def consider(hosts, source, prefilter=True):
+        nonlocal best
+        for host in hosts:
+            if host in tried or len(tried) > 30:
+                continue
+            if prefilter and _domain_grade(host, full, core) < 1:
+                continue  # an unrelated domain is never even opened
+            tried.add(host)
+            r = _check_site(host, source, name, fetch, ai)
+            if r and (best is None or r[3] > best[3]):
+                best = r
+
+    rounds = [
+        ("company site links", lambda: consider([h for lab, h in (site_links or []) if (full in lab or core in lab)], "company site", prefilter=False)),
+        ("Wikidata", lambda: (lambda wd: consider([domain_of(wd["website"]).removeprefix("www.")], "wikidata", prefilter=False) if wd and wd.get("website") else None)(wikidata_lookup(name, fetch))),
+        ("web search: official website", lambda: consider(_search_hosts([f'"{name}" official website']), "web search")),
+        ("web search: hint / sector", lambda: consider(_search_hosts([q for q in (f"{name} {hint}" if hint else "", f"{name} {context}" if context else "",
+                                                                                   f"{name} AI company" if ai else f"{name} company homepage") if q]), "web search")),
+        ("web search: about / contact", lambda: consider(_search_hosts([f"{name} about us", f"{name} contact"]), "web search")),
+    ]
+    done = []
+    for label, run in rounds:
+        done.append(label)
+        try:
+            run()
+        except Exception:
+            pass
+        if best:
+            how = best[1].replace("web search:", "web search (" + label.replace("web search: ", "") + "):", 1) if label.startswith("web search") else best[1]
+            return best[0], how, best[2]
+
+    done.append("guessed domains")  # last resort: guessed domains, accepted only with a readable, matching homepage (45 s budget)
+    deadline = time.time() + 45
+    for host in _guess_hosts(name, ai):
+        if time.time() > deadline:
+            break
         if host in tried:
             continue
         tried.add(host)
-        r = _check_site(host, src, name, fetch, ai)
-        if r and (best is None or r[3] > best[3]):
-            best = r
-        if best and best[3] >= 8:
-            break
-    if best is None:  # last resort: guessed domains, accepted only with a readable, matching homepage
-        for tld in ("ai", "com", "io", "co", "world", "tech", "app"):
-            host = f"{full}.{tld}"
-            if host in tried:
-                continue
-            r = _check_site(host, "guessed", name, fetch, ai)
-            if r and r[2]:
-                best = r
-                break
-    return (best[0], best[1], best[2]) if best else (None, "not found - no candidate passed the strict name check", None)
+        r = _check_site(host, "guessed", name, fetch, ai)
+        if r and r[2]:
+            return r[0], r[1], r[2]
+    host = f"{full}.com"  # the .com exists but blocks plain scripts (e.g. amazon.com): accepted, flagged for review
+    try:
+        import socket
+        for u in (f"https://{host}", f"https://www.{host}"):
+            try:
+                fetch(u)
+                raise LookupError("readable page that failed the name check stays rejected")
+            except LookupError:
+                raise
+            except Exception:
+                pass
+        socket.gethostbyname(host)
+        return f"https://{host}", "guessed .com; domain equals the name, homepage unreadable", None
+    except Exception:
+        pass
+    return None, "not found after: " + ", ".join(done) + " - type the website (and a hint) in the Fix box", None
 
 
 # ------------------------------------------------------------------ batch run
@@ -835,16 +932,40 @@ def run_batch(schema_path, out_path, logo_dir="logos", company_website=None, dom
     names = {s["entry"]["name"] for s in slots if not s["entry"].get("website") and not s["entry"].get("logo_url") and not s["entry"].get("logo_path")}
     # partners and customers can be ANY company (Google, Amazon, a bank ...): only the company itself and its competitors must look like AI / tech
     ai_names = {n for n in names if all(sl["row"] in ("company_logo", "competitors") for sl in slots if sl["entry"]["name"] == n)}
+    global _SEARCH_FAILS
+    _SEARCH_FAILS = 0
     sites_file = cache / "websites.json"  # step 1 results are remembered, so a re-run uses the same websites
     known = json.load(open(sites_file, encoding="utf-8")) if sites_file.exists() else {}
-    todo = sorted(n for n in names if norm(n) not in known)
+    hint_of = {sl["entry"]["name"]: sl["entry"].get("hint", "") for sl in slots if sl["entry"].get("hint")}
+    vm_c, vm_k = _find(schema, ("vertical_market",))
+    context = " ".join(str((vm_c or {}).get(vm_k) or "").replace(",", " ").split()[:6])  # sector words of the main company
+    todo = sorted(n for n in names if norm(n) not in known or n in hint_of)
+    why_not: dict = {}  # name -> the rounds that were tried (shown instead of a bare "not found")
+
+    def resolve(n, links=None):
+        return resolve_website(n, fetch, overrides, ai=n in ai_names, hint=hint_of.get(n, ""), context=context, site_links=links)
+
+    company_site = own_site
+    if own_name in todo and not own_site:  # the main company first: its own pages name the customers and partners
+        r = resolve(own_name)
+        if r[0]:
+            known[norm(own_name)] = list(r)
+            company_site = r[0]
+        else:
+            why_not[own_name] = r[1]
+        todo.remove(own_name)
+    elif not company_site and norm(own_name) in known:
+        company_site = known[norm(own_name)][0]
+    links = _site_links(company_site, fetch) if company_site else []
     with ThreadPoolExecutor(max_workers=3) as pool:
-        for n, r in zip(todo, pool.map(lambda n: resolve_website(n, fetch, overrides, ai=n in ai_names), todo)):
+        for n, r in zip(todo, pool.map(lambda n: resolve(n, links), todo)):
             if r[0]:
                 known[norm(n)] = list(r)
+            else:
+                why_not[n] = r[1]
     cache.mkdir(parents=True, exist_ok=True)
     json.dump(known, open(sites_file, "w", encoding="utf-8"), indent=1)
-    resolved = {n: (tuple(known[norm(n)]) if norm(n) in known else (None, "not found", None)) for n in names}
+    resolved = {n: (tuple(known[norm(n)]) if norm(n) in known else (None, why_not.get(n, "not found"), None)) for n in names}
     log("STEP 1 - official websites")
     for n in sorted(names):
         w, how, ver = resolved[n]
