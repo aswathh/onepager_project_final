@@ -147,6 +147,23 @@ def build(prep: dict, template: Path, values: dict | None):
     return {"report": built["report"], "checks": checks, "schema": data, "pptx": prep["out_pptx"]}
 
 
+def logo_report(prep: dict, names_new: dict, fx_new: dict) -> list:
+    """What happened to the names / fixes the user just gave (kept on screen until the next change)."""
+    wanted = [n.strip() for v in names_new.values() for n in v.split(",") if n.strip()]
+    lines = []
+    for row in prep["logos"]:
+        if row["name"] in wanted or row["name"] in fx_new:
+            if row["logo_file"]:
+                lines.append(f"✅ {row['slot']}: {row['name']} - logo from {row['website']}")
+            elif row["website"]:
+                lines.append(f"❌ {row['slot']}: {row['name']} - website {row['website']}, but no logo could be read (use Fix: logo URL or upload)")
+            else:
+                lines.append(f"❌ {row['slot']}: {row['name']} - no verified official website (use Fix: type the website)")
+    got = {r["name"] for r in prep["logos"]}
+    lines += [f"❌ {n}: not accepted as a company name" for n in wanted if n not in got]
+    return lines
+
+
 def apply_logo_changes(prep: dict, template: Path, website: str, fetch_web: bool, values: dict, names_new: dict, fx_new: dict, status):
     """Names typed for partners / customers / competitors and logo fixes: save them, fetch the logos again, keep every typed value."""
     fixes = load_fixes(prep["work"])
@@ -279,8 +296,12 @@ if prep and stage == "review":
                     if row["name"] in shown_names:
                         continue
                     shown_names.add(row["name"])
-                    with st.expander("Fix", expanded=False):
+                    with st.expander("Fix", expanded=level == "missing" and not row["website"]):
+                        if not row["website"]:
+                            st.caption(row["website_from"])  # which search rounds were tried
                         site = st.text_input("Official website", row["website"] or "", key=f"site_{ver}_{i}")
+                        hint = st.text_input("or a hint to search again (country, product, sector)", "", key=f"hint_{ver}_{i}",
+                                             help="Example: 'maritime analytics Netherlands'. The website search loops again with this hint.")
                         url = st.text_input("Direct logo image URL", "", key=f"url_{ver}_{i}")
                         up = st.file_uploader("or upload the logo", type=["png", "jpg", "jpeg", "webp"], key=f"up_{ver}_{i}")
                         fx = {}
@@ -288,31 +309,40 @@ if prep and stage == "review":
                             fx["website"] = site
                         if url:
                             fx["logo_url"] = url
+                        if hint.strip():
+                            fx["hint"] = hint.strip()
                         if up is not None:
                             fx["logo_path"] = save_manual_logo(prep["work"], row["name"], up.getvalue())
                         if fx:
                             fx_new[row["name"]] = fx
             sig = json.dumps([names_new, fx_new], sort_keys=True)
+            pending = bool(names_new or fx_new)
             st.caption("Logos are fetched automatically as soon as you change a name or fix a logo.")
-            if st.button("Fetch the logos again", disabled=not (names_new or fx_new), key=f"refix_{ver}"):
+            if st.button("Fetch the logos again", disabled=not pending, key=f"refix_{ver}"):
                 st.session_state["last_sig"] = None  # retry the same change
-            if (names_new or fx_new) and sig != st.session_state.get("last_sig"):
-                st.session_state["last_sig"] = sig
-                with st.status("Fetching the logos for your changes ...", expanded=True) as status:
+            if pending and sig != st.session_state.get("last_sig"):
+                with st.status("Fetching the logos for your changes ... (do not click anything until it is done)", expanded=True) as status:
                     try:
                         new = apply_logo_changes(prep, template, website, fetch_web, values, names_new, fx_new, status)
                         status.update(label="Logos updated", state="complete")
-                        st.session_state.update(prep=new, ver=ver + 1)
+                        st.session_state.update(prep=new, ver=ver + 1, last_sig=None, apply_report=logo_report(new, names_new, fx_new))
                         st.rerun()
                     except Exception as e:  # keep the message on screen (no rerun after a failure)
                         if type(e).__name__ in ("RerunException", "StopException"):
                             raise
+                        st.session_state.update(last_sig=sig, apply_report=[f"❌ Fetching the logos failed: {e}"])
                         status.update(label=f"Failed: {e}", state="error")
+            for line in st.session_state.get("apply_report", []):
+                (st.error if line.startswith("❌") else st.success)(line)
 
     with left:
         st.subheader("Preview of the one-pager (draft)")
         try:
-            st.image(draft_preview(prep, template, values), use_container_width=True)
+            img = draft_preview(prep, template, values)
+            try:
+                st.image(img, width="stretch")  # current Streamlit
+            except Exception:
+                st.image(img, use_container_width=True)  # older Streamlit
             st.caption("Approximate drawing. Install LibreOffice for an exact preview. The final .pptx is created when you confirm.")
         except Exception as e:
             st.warning(f"Could not draw the preview: {e}")
@@ -321,13 +351,23 @@ if prep and stage == "review":
     still = [describe(k)[0] for k, v in values.items() if not v]
     st.write(f"{len(still)} value(s) are still empty and will show N/A" + (": " + ", ".join(still) if still else "."))
     if st.button("Confirm and create the final one-pager", type="primary", key=f"build_{ver}"):
-        with st.spinner("Creating the final one-pager and validating ..."):
-            uv = load_user_values(prep["work"])
-            uv.update(typed)  # remembered: the next run of this company starts with your answers
-            save_user_values(prep["work"], uv)
-            st.session_state["result"] = build(prep, template, values)
-            st.session_state["stage"] = "done"
-        st.rerun()
+        use, go = prep, True
+        if names_new or fx_new:  # names or logo fixes that were not applied yet: apply them first, never build without them
+            with st.status("Applying your name / logo changes first ...", expanded=True) as status:
+                try:
+                    use = apply_logo_changes(prep, template, website, fetch_web, values, names_new, fx_new, status)
+                    status.update(label="Logos updated", state="complete")
+                except Exception as e:
+                    go = False
+                    st.session_state["apply_report"] = [f"❌ Fetching the logos failed: {e}"]
+                    status.update(label=f"Failed: {e}", state="error")
+        if go:
+            with st.spinner("Creating the final one-pager and validating ..."):
+                uv = load_user_values(use["work"])
+                uv.update(typed)  # remembered: the next run of this company starts with your answers
+                save_user_values(use["work"], uv)
+                st.session_state.update(prep=use, result=build(use, template, values), stage="done")
+            st.rerun()
 
 # ------------------------------------------------------------------ step 3: the finished one-pager
 if prep and stage == "done" and r:
