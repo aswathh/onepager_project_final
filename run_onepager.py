@@ -152,8 +152,8 @@ def save_user_values(work: Path, values: dict):
 
 
 def schema_with_rows(schema_path: Path, work: Path, user_values: dict) -> Path:
-    """Partner / customer / competitor names typed by the user must exist BEFORE the logo step: write them into a copy of the schema."""
-    rows = {k: v for k, v in user_values.items() if k in ROW_KEYS and v}
+    """Partner / customer / competitor names typed (or removed) by the user must be known BEFORE the logo step: write them into a copy of the schema."""
+    rows = {k: v for k, v in user_values.items() if k in ROW_KEYS}  # an EMPTY value is a real answer: the user removed every name
     if not rows:
         return Path(schema_path)
     data = json.load(open(schema_path, encoding="utf-8"))
@@ -175,6 +175,8 @@ def logo_flag(row: dict) -> tuple[str, str]:
         return "warn", "fallback source, NOT the company site - check it is the right brand"
     if "LOW-RES" in note:
         return "warn", "low resolution"
+    if row.get("website_verified") is None and "unreadable" in str(row.get("website_from", "")):
+        return "warn", "domain equals the name but its homepage could not be read - check the website"
     if row.get("website_verified") is False:
         return "warn", "website title does not mention the name - check the website"
     if not row.get("website"):
