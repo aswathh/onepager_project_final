@@ -305,13 +305,21 @@ if prep and stage == "review":
                     with st.expander("Fix", expanded=level == "missing" and not row["website"]):
                         if not row["website"]:
                             st.caption(row["website_from"])  # which search rounds were tried
+                        cands = [c for c in row.get("candidates", []) if c["site"] != row["website"]]
+                        if cands:
+                            pick = st.selectbox("Other possible websites (pick the right one)", ["(keep the current one)"] + [f"{c['site']} - {c['title'][:50]}" for c in cands],
+                                                key=f"pick_{ver}_{i}")
+                        else:
+                            pick = ""
                         site = st.text_input("Official website", row["website"] or "", key=f"site_{ver}_{i}")
                         hint = st.text_input("or a hint to search again (country, product, sector)", "", key=f"hint_{ver}_{i}",
                                              help="Example: 'maritime analytics Netherlands'. The website search loops again with this hint.")
                         url = st.text_input("Direct logo image URL", "", key=f"url_{ver}_{i}")
                         up = st.file_uploader("or upload the logo", type=["png", "jpg", "jpeg", "webp"], key=f"up_{ver}_{i}")
                         fx = {}
-                        if site and site != (row["website"] or ""):
+                        if pick and not pick.startswith("(keep"):
+                            fx["website"] = pick.split(" - ")[0]
+                        elif site and site != (row["website"] or ""):
                             fx["website"] = site
                         if url:
                             fx["logo_url"] = url
