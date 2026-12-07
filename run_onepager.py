@@ -175,6 +175,8 @@ def logo_flag(row: dict) -> tuple[str, str]:
         return "warn", "fallback source, NOT the company site - check it is the right brand"
     if "LOW-RES" in note:
         return "warn", "low resolution"
+    if row.get("ambiguous"):
+        return "warn", "several possible websites - pick the right one under Fix"
     if row.get("website_verified") is None and "unreadable" in str(row.get("website_from", "")):
         return "warn", "domain equals the name but its homepage could not be read - check the website"
     if row.get("website_verified") is False:
