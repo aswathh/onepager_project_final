@@ -9,6 +9,7 @@ gaps -> merge -> logos from the OFFICIAL websites -> combined json -> LLM -> fin
 from __future__ import annotations
 
 import hashlib
+import time
 import io
 import json
 import shutil
@@ -228,19 +229,20 @@ if st.button("1. Collect the data", type="primary", disabled=not (company and te
 prep, stage, r = st.session_state.get("prep"), st.session_state.get("stage"), st.session_state.get("result")
 
 # ------------------------------------------------------------------ step 2: preview, edit, confirm (nothing is final yet)
-def draft_preview(prep: dict, template: Path, values: dict):
-    """Fill a DRAFT slide from the current values (the real files are untouched) and return it as an image."""
+def draft_preview(prep: dict, template: Path, values: dict, exact: bool = False):
+    """Fill a DRAFT slide from the current values (the real files are untouched) and return it as an image.
+    The quick drawing is used while you edit; the exact LibreOffice picture only when `exact` is ticked (it can be slow)."""
     data = json.load(open(prep["final"], encoding="utf-8"))
     for k, v in values.items():
         set_path(data, k, v)
-    key = hashlib.md5(json.dumps(data, sort_keys=True, ensure_ascii=False).encode()).hexdigest()
+    key = hashlib.md5((json.dumps(data, sort_keys=True, ensure_ascii=False) + str(exact)).encode()).hexdigest()
     cache = st.session_state.setdefault("draft_cache", {})
     if key in cache:
         return cache[key]
     dj, dp = prep["work"] / "_draft.json", prep["work"] / "_draft.pptx"
     json.dump(data, open(dj, "w", encoding="utf-8"), indent=2, ensure_ascii=False)
     build_pipeline(dj, template, dp, mapping=prep["mapping"])
-    png = render_png(dp) if shutil.which("soffice") or shutil.which("libreoffice") else None
+    png = render_png(dp) if exact else None
     img = Image.open(png).copy() if png else draw_preview(dp)
     cache.clear()
     cache[key] = img
@@ -352,15 +354,22 @@ if prep and stage == "review":
 
     with left:
         st.subheader("Preview of the one-pager (draft)")
+        exact = False
+        if shutil.which("soffice") or shutil.which("libreoffice"):
+            exact = st.checkbox("Exact preview with LibreOffice (slower)", False, key=f"exact_{ver}")
+        slot = st.empty()
+        slot.info("Drawing the preview ...")
+        t0 = time.time()
         try:
-            img = draft_preview(prep, template, values)
-            try:
-                st.image(img, width="stretch")  # current Streamlit
-            except Exception:
-                st.image(img, use_container_width=True)  # older Streamlit
-            st.caption("Approximate drawing. Install LibreOffice for an exact preview. The final .pptx is created when you confirm.")
+            img = draft_preview(prep, template, values, exact)
+            with slot.container():
+                try:
+                    st.image(img, width="stretch")  # current Streamlit
+                except Exception:
+                    st.image(img, use_container_width=True)  # older Streamlit
+                st.caption(f"Draft drawn in {time.time() - t0:.1f}s. It is an approximate drawing; the final .pptx is created when you confirm.")
         except Exception as e:
-            st.warning(f"Could not draw the preview: {e}")
+            slot.error(f"The preview could not be drawn: {type(e).__name__}: {e}")
 
     st.divider()
     still = [describe(k)[0] for k, v in values.items() if not v]
