@@ -11,6 +11,23 @@ import copy
 import json
 import re
 
+EXPLICIT_ONLY = ("product.vertical_market",)  # never inferred: only what the questionnaire or a web page states in so many words
+_STOPW = {"and", "with", "other", "sector", "sectors", "industry", "industries", "market", "markets", "services", "solutions"}
+
+
+def explicit_in(item: str, text: str) -> bool:
+    """Every content word of `item` (compared by its first 5 letters, so defense / defence match) occurs in `text`."""
+    hay = (text or "").lower()
+    words = [w for w in re.findall(r"[a-z]{4,}", item.lower()) if w not in _STOPW]
+    return all(w[:5] in hay for w in words) if words else (item.strip().lower() in hay and bool(item.strip()))
+
+
+def keep_explicit_items(value, text: str) -> str:
+    """The comma separated items of `value` that are stated in `text`; items that are only assumed are dropped."""
+    items = [i.strip() for i in re.split(r"[,;/]", str(value or "")) if i.strip()]
+    return ", ".join(i for i in items if explicit_in(i, text))
+
+
 SKIP = {"company_name", "product_name", "website", "gtm_partners", "key_customers", "competitors", "company_logo"}
 
 RULES = """You finish a company one-pager. You get JSON of text fields. Return JSON with EXACTLY the same keys.
@@ -23,6 +40,7 @@ Formats:
 - company.headquarters: only the place (e.g. "Kolkata, West Bengal").
 - product.models: only model names, comma separated.
 - product.vertical_market, route_to_market, deployment_type, inference_hardware, training_hardware, ai_framework, serving_framework, additional_ai_software_stack: short comma-separated phrases, no full sentences.
+- product.vertical_market: ONLY industries or sectors that are written in the given text. Never add, infer or generalise one.
 - company.overview: 2-3 complete sentences about the company, at most {overview} characters.
 - product.description: 2-3 complete sentences about the product, at most {description} characters.
 Never end a sentence in the middle. Output JSON only."""
@@ -80,6 +98,8 @@ def finalize_combined(combined: dict, limits: dict, log=print, llm=_call_ollama,
             why = f"too long ({len(new.strip())} > {lim})"
         elif not grounded(src, new):
             why = "contains a number or name that is not in the original"
+        elif key in EXPLICIT_ONLY and len(keep_explicit_items(new, src).split(", ")) != len([i for i in re.split(r"[,;/]", new) if i.strip()]):
+            why = "adds a market that is not stated in the original"
         if why:
             notes.append(f"LLM value for {key} rejected ({why}); original kept")
             continue
