@@ -37,6 +37,7 @@ from pptx import Presentation
 
 from rendering import fill_template as ft
 from schemas.field_definitions import apply_rules_to_sections, get_block_limits
+from llm.finalizer import EXPLICIT_ONLY, keep_explicit_items
 from rendering.logo_extractor import http_get, resolve_website, run_batch, slug
 
 # names used by the template map builder  ->  keys of the extraction schema
@@ -473,6 +474,20 @@ def run_search_and_extract(company: str, product: str, questionnaire_text: str, 
                 if v not in EMPTY and f"{sec}.{k}" not in origin and base[sec].get(k) not in EMPTY:
                     origin[f"{sec}.{k}"] = label
 
+    # EXPLICIT-ONLY fields (vertical market): no assumptions. A value stays only if the questionnaire states it (label cell, or an LLM
+    # answer whose words are in the questionnaire text); saved data and guesses are dropped, so the web is searched for it.
+    q_llm = next((d for lab, d in sources if lab == "questionnaire (LLM)"), {})
+    for key in EXPLICIT_ONLY:
+        sec, fld = key.split(".", 1)
+        keep = (pairs or {}).get(key)
+        if not keep:
+            v = (q_llm.get(sec) or {}).get(fld)
+            if isinstance(v, str) and re.search(r"vertical|industr|sector|market|segment|domain", questionnaire_text or "", re.I):
+                keep = keep_explicit_items(v, questionnaire_text) or None
+        if base[sec].get(fld) and base[sec][fld] != keep:
+            log(f"   {key}: a value from saved data / an assumption was dropped - it must be stated in the questionnaire or on the web")
+        base[sec][fld] = keep
+
     missing = detect_missing_fields(base)
     n_missing = len(missing["all_missing_fields"])
     log(f"3. {n_missing} fields still missing")
@@ -500,6 +515,15 @@ def run_search_and_extract(company: str, product: str, questionnaire_text: str, 
         evidence = filter_chunks_for_missing_fields(chunks, missing)
         log(f"Evidence found for {sum(1 for v in evidence.values() if v.get('evidence'))} of {len(evidence)} fields")
         web_results = extract_from_web(evidence, company_name=company, product_name=product or None, official_domain=domain)
+        for key in EXPLICIT_ONLY:  # the web answer must be stated in the quoted evidence, item by item
+            wd = web_results.get(key.split(".", 1)[1])
+            if wd and wd.get("status") == "extracted":
+                kept = keep_explicit_items(wd.get("answer") or "", wd.get("evidence") or "")
+                if kept:
+                    wd["answer"] = kept
+                else:
+                    wd.update(answer=None, status="rejected: not stated explicitly in the evidence")
+                    log(f"   {key}: the web answer was an assumption (not stated in the evidence) - left empty")
         log(f"LLM extracted {sum(1 for v in web_results.values() if v.get('status') == 'extracted')} of {len(web_results)} fields")
     else:
         log("4. Nothing missing - no web search needed")
@@ -626,16 +650,21 @@ def init_map(template: str | Path, map_path: str | Path | None = None) -> Path:
     return dest
 
 
-def render_png(pptx: Path, dpi: int = 110) -> Path | None:
+def render_png(pptx: Path, dpi: int = 110, timeout: int = 45) -> Path | None:
+    """Exact picture of the slide through LibreOffice. Never blocks longer than `timeout` seconds: returns None instead."""
     exe = shutil.which("soffice") or shutil.which("libreoffice")
     if not exe or not shutil.which("pdftoppm"):
         print("preview skipped: needs LibreOffice (soffice) and pdftoppm installed")
         return None
-    with tempfile.TemporaryDirectory() as tmp:
-        subprocess.run([exe, "--headless", "--convert-to", "pdf", "--outdir", tmp, str(pptx)], check=True, capture_output=True, timeout=180)
-        out = pptx.with_suffix("")
-        subprocess.run(["pdftoppm", "-png", "-r", str(dpi), "-singlefile", str(Path(tmp) / (pptx.stem + ".pdf")), str(out)], check=True)
-    return out.with_suffix(".png")
+    try:
+        with tempfile.TemporaryDirectory() as tmp:
+            subprocess.run([exe, "--headless", "--convert-to", "pdf", "--outdir", tmp, str(pptx)], check=True, capture_output=True, timeout=timeout)
+            out = pptx.with_suffix("")
+            subprocess.run(["pdftoppm", "-png", "-r", str(dpi), "-singlefile", str(Path(tmp) / (pptx.stem + ".pdf")), str(out)], check=True, timeout=timeout)
+        return out.with_suffix(".png")
+    except (subprocess.TimeoutExpired, subprocess.CalledProcessError, OSError) as e:
+        print(f"preview skipped: LibreOffice did not finish ({type(e).__name__})")
+        return None
 
 
 def _apply_fixes(cleaned: dict, fixes: dict) -> dict:
