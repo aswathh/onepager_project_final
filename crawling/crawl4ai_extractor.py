@@ -1,5 +1,9 @@
  
 import asyncio
+import hashlib
+import json
+import time
+from pathlib import Path
 from urllib.parse import urlparse
 
 from crawl4ai import (
@@ -15,7 +19,10 @@ from crawl4ai import (
 MIN_USEFUL_CHARACTERS = 300
 
 # Crawl the highest-priority pages first and stop at this many.
-MAX_PAGES = 30
+MAX_PAGES = 15          # was 30: the official site and the best sources come first, the rest rarely adds facts
+CONCURRENT_PAGES = 4    # pages crawled at the same time (was one after another)
+PAGE_CACHE_DIR = Path("output/.cache/pages")   # a page crawled in the last 7 days is not crawled again
+PAGE_CACHE_DAYS = 7
 
 
 # ============================================================
@@ -218,6 +225,30 @@ def collect_unique_pages(search_results):
 # STEP 5: Crawl all unique webpages
 # ============================================================
 
+def _cache_file(url):
+    return PAGE_CACHE_DIR / (hashlib.md5(url.encode("utf-8")).hexdigest() + ".json")
+
+
+def load_cached_page(page):
+    """Crawled content of this URL from the last 7 days, with THIS run's search metadata on top."""
+    f = _cache_file(page.get("url", ""))
+    try:
+        if f.exists() and time.time() - f.stat().st_mtime < PAGE_CACHE_DAYS * 86400:
+            return {**json.load(open(f, encoding="utf-8")), **page}
+    except Exception:
+        pass
+    return None
+
+
+def save_cached_page(result):
+    try:
+        if result.get("success") and result.get("content_length", 0) > 200:
+            PAGE_CACHE_DIR.mkdir(parents=True, exist_ok=True)
+            json.dump(result, open(_cache_file(result.get("url", "")), "w", encoding="utf-8"), ensure_ascii=False)
+    except Exception:
+        pass
+
+
 async def crawl_webpages(search_results):
     """
     Crawl unique, identity-verified URLs.
@@ -254,48 +285,31 @@ async def crawl_webpages(search_results):
     run_config = CrawlerRunConfig(
         cache_mode=CacheMode.BYPASS,
         word_count_threshold=0,
-        page_timeout=60000,
-        delay_before_return_html=1.5,
+        page_timeout=40000,
+        delay_before_return_html=0.6,
         remove_overlay_elements=True
     )
 
-    crawled_pages = []
+    semaphore = asyncio.Semaphore(CONCURRENT_PAGES)
+
+    async def crawl_one(index, page):
+        cached = load_cached_page(page)
+        if cached:
+            print(f"[{index}/{len(unique_pages)}] from cache: {page['url']}")
+            return cached
+        async with semaphore:  # at most CONCURRENT_PAGES pages at a time
+            print(f"[{index}/{len(unique_pages)}] Crawling: {page['url']}")
+            crawl_result = await crawl_single_url(crawler, page, run_config)
+        print(f"[{index}/{len(unique_pages)}] success={crawl_result['success']} chars={crawl_result['content_length']}")
+        save_cached_page(crawl_result)
+        return crawl_result
 
     async with AsyncWebCrawler(
         config=browser_config
     ) as crawler:
-
-        for index, page in enumerate(
-            unique_pages,
-            start=1
-        ):
-
-            print(
-                f"\n[{index}/{len(unique_pages)}] Crawling:"
-            )
-            print(page["url"])
-
-            crawl_result = await crawl_single_url(
-                crawler,
-                page,
-                run_config
-            )
-
-            print("Success:", crawl_result["success"])
-            print(
-                "Content characters:",
-                crawl_result["content_length"]
-            )
-            print(
-                "Identity verified:",
-                crawl_result["identity_verified"]
-            )
-            print(
-                "Related fields:",
-                crawl_result["related_fields"]
-            )
-
-            crawled_pages.append(crawl_result)
+        crawled_pages = list(await asyncio.gather(
+            *[crawl_one(i, pg) for i, pg in enumerate(unique_pages, start=1)]
+        ))
 
     return crawled_pages
 
