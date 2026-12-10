@@ -456,7 +456,9 @@ def run_search_and_extract(company: str, product: str, questionnaire_text: str, 
         log(f"1. Questionnaire: {len(pairs)} labelled answers read word for word ({', '.join(sorted(pairs))})")
         sources.append(("questionnaire", questionnaire_pairs_as_schema(pairs)))
         log("   LLM is reading the rest of the questionnaire ...")
-        q = extract_from_questionnaire(questionnaire_text, company, product or "")
+        skip = {k.split(".", 1)[1] for k in (pairs or {})}  # fields already read word for word from a cell: no LLM call for them
+        log(f"   {len(skip)} fields skip the LLM (answered by label cells)")
+        q = extract_from_questionnaire(questionnaire_text, company, product or "", skip_fields=skip)
         sources.append(("questionnaire (LLM)", q.model_dump() if hasattr(q, "model_dump") else q))
     sources += [(f"saved: {n}", d) for n, d in saved]
     if saved:
