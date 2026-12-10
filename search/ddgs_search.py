@@ -1,6 +1,9 @@
  
+import hashlib
+import json
 import re
 import time
+from pathlib import Path
 
 from ddgs import DDGS
 from urllib.parse import urlparse
@@ -15,8 +18,8 @@ MAX_RESULTS_PER_QUERY = 5
 # Free search engines rate-limit quickly. Pause between queries and
 # retry empty/failed searches instead of silently returning nothing.
 SEARCH_RETRIES = 3
-RETRY_DELAY_SECONDS = 2.0
-QUERY_PAUSE_SECONDS = 1.0
+RETRY_DELAY_SECONDS = 1.0
+QUERY_PAUSE_SECONDS = 0.3
 
 # Domains that never prove ownership of a company website
 NON_OFFICIAL_DOMAINS = (
@@ -310,7 +313,7 @@ def build_search_query(
 # Web search
 # ============================================================
 
-def search_web(
+def _search_web_uncached(
     query,
     max_results=MAX_RESULTS_PER_QUERY,
     retries=SEARCH_RETRIES
@@ -373,6 +376,39 @@ def search_web(
         if attempt < retries:
             time.sleep(RETRY_DELAY_SECONDS * attempt)
 
+    return results
+
+
+SEARCH_CACHE_DIR = Path("output/.cache/search")  # the same query within 7 days is answered from disk
+SEARCH_CACHE_DAYS = 7
+MAX_FAIL_STREAK = 3        # after 3 queries in a row that found nothing, the engine is probably blocked: skip for 2 minutes
+_fail_streak, _last_fail = 0, 0.0
+
+
+def search_web(query, max_results=MAX_RESULTS_PER_QUERY, retries=SEARCH_RETRIES):
+    """search_web with a disk cache and a stop for a blocked search engine (same results, much less waiting)."""
+    global _fail_streak, _last_fail
+    f = SEARCH_CACHE_DIR / (hashlib.md5(f"{query}|{max_results}".encode("utf-8")).hexdigest() + ".json")
+    try:
+        if f.exists() and time.time() - f.stat().st_mtime < SEARCH_CACHE_DAYS * 86400:
+            return json.load(open(f, encoding="utf-8"))
+    except Exception:
+        pass
+    if _fail_streak >= MAX_FAIL_STREAK:
+        if time.time() - _last_fail < 120:
+            print(f"Search skipped (engine looks blocked): {query}")
+            return []
+        _fail_streak = 0
+    results = _search_web_uncached(query, max_results, retries)
+    if results:
+        _fail_streak = 0
+        try:
+            SEARCH_CACHE_DIR.mkdir(parents=True, exist_ok=True)
+            json.dump(results, open(f, "w", encoding="utf-8"), ensure_ascii=False)
+        except Exception:
+            pass
+    else:
+        _fail_streak, _last_fail = _fail_streak + 1, time.time()
     return results
 
 
