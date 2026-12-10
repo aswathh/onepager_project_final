@@ -533,6 +533,7 @@ answer this field for the target company.
             ],
             "format": WEB_ANSWER_FORMAT,
             "stream": False,
+            "keep_alive": "30m",  # keep the model in memory between calls
             "think": False,
             "options": {
                 "temperature": 0,
