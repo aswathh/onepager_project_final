@@ -294,6 +294,7 @@ def call_ollama(
             "model": MODEL_NAME,
             "messages": messages,
             "stream": False,
+            "keep_alive": "30m",  # keep the model in memory between calls
             "format": output_schema,
             "think": False,
             "options": {
@@ -624,7 +625,8 @@ Use null for both when the passages do not answer this field.
 def extract_questionnaire_answers(
     questionnaire_text: str,
     company_name: str,
-    product_name: str
+    product_name: str,
+    skip_fields=()
 ):
     """
     Extract company and product information using only the
@@ -653,8 +655,13 @@ def extract_questionnaire_answers(
         (section, field_name, definition)
         for section, fields in definitions.items()
         for field_name, definition in fields.items()
-        if field_name not in NAME_FIELDS
+        if field_name not in NAME_FIELDS and field_name not in skip_fields  # skipped = already read from a questionnaire cell
     ]
+    for section, fields in definitions.items():
+        for field_name in fields:
+            if field_name in skip_fields:
+                answers[section][field_name] = None
+                evidence_data[section][field_name] = {"quote": None, "source": None}
 
     for number, (section, field_name, definition) in enumerate(
         work, start=1
@@ -787,7 +794,8 @@ def extract_from_questionnaire(
     questionnaire_text: str,
     company_name: str,
     product_name: str,
-    return_evidence=False
+    return_evidence=False,
+    skip_fields=()
 ):
     """
     Default:
@@ -800,7 +808,8 @@ def extract_from_questionnaire(
     extracted_answers, evidence_data = extract_questionnaire_answers(
         questionnaire_text=questionnaire_text,
         company_name=company_name,
-        product_name=product_name
+        product_name=product_name,
+        skip_fields=skip_fields
     )
 
     if not return_evidence:
