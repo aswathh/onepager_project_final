@@ -51,7 +51,7 @@ def _call_ollama(messages: list[dict], schema: dict) -> dict:
     from llm.ollama_client import MODEL_NAME, OLLAMA_URL
 
     r = requests.post(OLLAMA_URL, timeout=300, json={
-        "model": MODEL_NAME, "messages": messages, "stream": False, "format": schema, "think": False,
+        "model": MODEL_NAME, "messages": messages, "stream": False, "format": schema, "think": False, "keep_alive": "30m",
         "options": {"temperature": 0, "num_ctx": 8192, "num_predict": 2500}})
     r.raise_for_status()
     content = (r.json().get("message") or {}).get("content", "").strip()
