@@ -36,6 +36,30 @@ ICON = {"PASS": "✅", "WARN": "⚠️", "FAIL": "❌"}
 st.set_page_config(page_title="One-pager generator", page_icon="📄", layout="wide")
 
 
+class Tracker:
+    """Progress bar inside st.status. Each stage owns a range; every log message moves the bar a bit.
+    Pass it wherever a `status` (with .write) is expected."""
+
+    def __init__(self, status):
+        self.status = status
+        self.bar = status.progress(0, text="Starting ...")
+        self.lo = self.hi = 0.0
+        self.n = 0
+
+    def stage(self, lo, hi, text):
+        self.lo, self.hi, self.n = lo, hi, 0
+        self.bar.progress(int(lo * 100), text=text)
+
+    def write(self, msg):
+        self.status.write(msg)
+        self.n += 1
+        pct = self.lo + (self.hi - self.lo) * (1 - 0.85 ** self.n)  # never reaches the end of its stage
+        self.bar.progress(min(int(pct * 100), 99), text=str(msg)[:90])
+
+    def done(self, text="Done"):
+        self.bar.progress(100, text=text)
+
+
 def _offline(url):
     raise IOError("web fetching is switched off")
 
@@ -180,7 +204,10 @@ def apply_logo_changes(prep: dict, template: Path, website: str, fetch_web: bool
     uv = load_user_values(prep["work"])
     uv.update(names_new)
     save_user_values(prep["work"], uv)
-    new = prepare(prep["schema_path"], template, website, fetch_web, fixes, status, finalize=False, user_values=uv)
+    tr = Tracker(status)
+    tr.stage(0.0, 0.95, "Fetching logos ...")
+    new = prepare(prep["schema_path"], template, website, fetch_web, fixes, tr, finalize=False, user_values=uv)
+    tr.done("Logos updated")
     new["user_keys"] = prep.get("user_keys", [])
     write_values(new, values)  # the LLM is not run again; everything you typed so far is kept
     return new
@@ -210,17 +237,22 @@ if st.button("1. Collect the data", type="primary", disabled=not (company and te
         st.session_state.pop(k, None)
     with st.status("Working in the backend ...", expanded=True) as status:
         try:
+            tr = Tracker(status)
+            tr.stage(0.00, 0.05, "Checking web access ...")
             if fetch_web:
                 ok, why = check_web()
                 if not ok:
                     raise RuntimeError(f"Cannot reach the web, so official logos cannot be fetched: {why}")
-            schema_path = build_schema(company, product, qfile, OUT, status.write, force=ignore_saved, website=website)
+            tr.stage(0.05, 0.55, "Reading questionnaire and searching the web ...")
+            schema_path = build_schema(company, product, qfile, OUT, tr.write, force=ignore_saved, website=website)
             work = OUT / "onepagers" / slug(company_name_of(schema_path) or schema_path.stem)
             work.mkdir(parents=True, exist_ok=True)
             uv = {} if ignore_saved else load_user_values(work)  # answers you gave in an earlier run of this company
-            prep = prepare(schema_path, template, website, fetch_web, load_fixes(work), status, user_values=uv)
+            tr.stage(0.55, 0.97, "Logos and LLM ...")
+            prep = prepare(schema_path, template, website, fetch_web, load_fixes(work), tr, user_values=uv)
             write_values(prep, {k: v for k, v in uv.items() if k not in ROW_KEYS})
             prep["user_keys"] = sorted(uv)
+            tr.done("Data collected")
             st.session_state.update(prep=prep, stage="review", ver=st.session_state.get("ver", 0) + 1)
             status.update(label="Data collected - now please review it (step 2 below)", state="complete")
         except Exception as e:  # show the problem instead of a stack trace
@@ -386,11 +418,13 @@ if prep and stage == "review":
                     st.session_state["apply_report"] = [f"❌ Fetching the logos failed: {e}"]
                     status.update(label=f"Failed: {e}", state="error")
         if go:
-            with st.spinner("Creating the final one-pager and validating ..."):
-                uv = load_user_values(use["work"])
-                uv.update(typed)  # remembered: the next run of this company starts with your answers
-                save_user_values(use["work"], uv)
-                st.session_state.update(prep=use, result=build(use, template, values), stage="done")
+            bar = st.progress(0, text="Saving your answers ...")
+            uv = load_user_values(use["work"])
+            uv.update(typed)  # remembered: the next run of this company starts with your answers
+            save_user_values(use["work"], uv)
+            bar.progress(30, text="Filling the template and validating ...")
+            st.session_state.update(prep=use, result=build(use, template, values), stage="done")
+            bar.progress(100, text="Done")
             st.rerun()
 
 # ------------------------------------------------------------------ step 3: the finished one-pager
