@@ -226,6 +226,7 @@ with st.sidebar:
     website = st.text_input("Company website (optional)", placeholder="https://www.company.com", key="website")
     fetch_web = st.checkbox("Fetch logos from the official websites", True, key="fetch_web")
     ignore_saved = st.checkbox("Ignore data and answers saved from earlier runs", False, key="ignore_saved")
+    per_row = st.select_slider("Fields per row (step 2)", options=[2, 3, 4], value=4, key="per_row")
 
 company = st.text_input("Company name", placeholder="e.g. Assessli", key="company")
 product = st.text_input("Product name (optional)", key="product",
@@ -281,11 +282,58 @@ def draft_preview(prep: dict, template: Path, values: dict, exact: bool = False)
     return img
 
 
+LABELS = {"company.gtm_partners": "GTM partners", "company.key_customers": "Key customers", "company.competitors": "Main competitors"}
+LEVEL_ICON = {"ok": "✅", "warn": "⚠️", "missing": "❌"}
+
+
+def card():
+    """a bordered box (older Streamlit versions have no border option)"""
+    try:
+        return st.container(border=True)
+    except TypeError:
+        return st.container()
+
+
+def is_long(x: dict) -> bool:
+    return len(x["value"]) > 70 or x["field"].endswith(("overview", "description"))
+
+
+def render_fields(group: list, ver: int, values: dict, typed: dict, ncols: int = 4):
+    """Fields of one section, aligned: short fields side by side in a grid (ncols per row), long ones (descriptions) full width.
+    Missing fields come first, the others keep the order of the template."""
+    def one(x):
+        label, hint = describe(x["field"])
+        help_ = " ".join(p for p in (("Source: " + x["source"]) if x["source"] else "", hint) if p) or None
+        kw = dict(key=f"fld_{ver}_{x['field']}", help=help_)
+        shown = ("❌ " if not x["value"] else "") + label
+        v = st.text_area(shown, x["value"], height=110, **kw) if is_long(x) else st.text_input(shown, x["value"], **kw)
+        values[x["field"]] = v.strip()
+        if v.strip() != x["value"].strip():
+            typed[x["field"]] = v.strip()
+
+    short = []
+
+    def flush():
+        for i in range(0, len(short), ncols):
+            for col, x in zip(st.columns(ncols), short[i:i + ncols]):
+                with col:
+                    one(x)
+        short.clear()
+
+    for x in sorted(group, key=lambda x: bool(x["value"])):
+        if is_long(x):
+            flush()
+            one(x)
+        else:
+            short.append(x)
+    flush()
+
+
 if prep and stage == "review":
     ver = st.session_state["ver"]
     st.header(f"2. Preview and complete: {prep['name']}")
-    st.info("This is a DRAFT of your one-pager. Boxes marked N/A are still empty: fill them in on the right. Change anything that is wrong. "
-            "The preview on the left updates when you press Enter or click outside the box. When it looks right, press Confirm at the bottom.")
+    st.info("This is a DRAFT of your one-pager. Fields marked ❌ are still empty: fill them in below the preview (tabs: Company, Product, Partners & logos). "
+            "The preview above updates when you press Enter or click outside the box. When it looks right, press Confirm at the bottom.")
     final = json.load(open(prep["final"], encoding="utf-8"))
     try:
         origin = json.load(open(prep["schema_path"].with_suffix(".sources.json"), encoding="utf-8"))
@@ -293,76 +341,71 @@ if prep and stage == "review":
         origin = {}
     origin.update({k: "you (saved earlier)" for k in prep.get("user_keys", [])})
     rows = field_rows(final, prep["mapping"], origin)
-    left, right = st.columns([5, 4], gap="large")
-    values, typed = {}, {}
+    flags = [logo_flag(x) for x in prep["logos"]]
+    groups = {sec: [x for x in rows if x["field"].startswith(sec + ".")] for sec in ("company", "product")}
+    miss = {sec: sum(1 for x in g if not x["value"]) for sec, g in groups.items()}
+    logos_missing = sum(1 for lvl, _ in flags if lvl == "missing")
+    values, typed, names_new, fx_new = {}, {}, {}, {}
 
-    with right:
-        n_missing = sum(1 for x in rows if not x["value"])
-        st.markdown(f"**{n_missing} value(s) missing** (marked with a red cross). Fill them in or leave them empty to show N/A.")
-        for title, sec in (("Company", "company"), ("Product", "product")):
-            group = [x for x in rows if x["field"].startswith(sec + ".")]
-            with st.expander(f"{title} ({sum(1 for x in group if not x['value'])} missing)", expanded=True):
-                for x in sorted(group, key=lambda x: bool(x["value"])):  # missing ones first
-                    label, hint = describe(x["field"])
-                    help_ = " ".join(p for p in (("Source: " + x["source"]) if x["source"] else "", hint) if p) or None
-                    shown = ("❌ " if not x["value"] else "") + label
-                    kw = dict(key=f"fld_{ver}_{x['field']}", help=help_)
-                    if len(x["value"]) > 70 or x["field"].endswith(("overview", "description")):
-                        v = st.text_area(shown, x["value"], height=110, **kw)
-                    else:
-                        v = st.text_input(shown, x["value"], **kw)
-                    values[x["field"]] = v.strip()
-                    if v.strip() != x["value"].strip():
-                        typed[x["field"]] = v.strip()
+    summary = st.container()  # filled at the end, when everything the user typed is known
+    preview_box = st.container()  # the draft preview sits on top; it is drawn at the end, when all typed values are known
 
-        names_new, fx_new = {}, {}
-        with st.expander("Partners, customers, competitors and logos", expanded=True):
+    # ---------------------------------------------------------------- right: the inputs, one tab per topic
+    with st.container():
+        t_comp, t_prod, t_part = st.tabs([f"🏢 Company ({miss['company']} missing)", f"📦 Product ({miss['product']} missing)",
+                                          f"🤝 Partners & logos ({logos_missing} missing)"])
+        with t_comp:
+            render_fields(groups["company"], ver, values, typed, per_row)
+        with t_prod:
+            render_fields(groups["product"], ver, values, typed, per_row)
+        with t_part:
             st.caption("Names separated by commas. Add or remove names and the logos change automatically. Every logo is fetched from that company's official website.")
-            for key in ROW_KEYS:
-                label = {"company.gtm_partners": "GTM partners", "company.key_customers": "Key customers", "company.competitors": "Main competitors"}[key]
+            for col, key in zip(st.columns(len(ROW_KEYS)), ROW_KEYS):
                 cur = current_names(final, key)
-                t = st.text_input(("❌ " if not cur else "") + label, cur, key=f"rows_{ver}_{key}")
+                with col:
+                    t = st.text_input(("❌ " if not cur else "") + LABELS[key], cur, key=f"rows_{ver}_{key}")
                 if t.strip() != cur.strip():
                     names_new[key] = t.strip()
-            flags = [logo_flag(x) for x in prep["logos"]]
-            shown_names, cols = set(), st.columns(3)
+            st.markdown("**Logos**")
+            shown_names, cols = set(), st.columns(per_row)
             for i, (row, (level, why)) in enumerate(zip(prep["logos"], flags)):
-                with cols[i % 3]:
-                    if row["logo_file"]:
-                        st.image(row["logo_file"], width=110)
-                    else:
-                        st.error("no logo")
-                    st.caption(f"{ {'ok': '✅', 'warn': '⚠️', 'missing': '❌'}[level] } **{row['name']}**  \n{why}")
-                    if row["name"] in shown_names:
-                        continue
-                    shown_names.add(row["name"])
-                    with st.expander("Fix", expanded=level == "missing" and not row["website"]):
-                        if not row["website"]:
-                            st.caption(row["website_from"])  # which search rounds were tried
-                        cands = [c for c in row.get("candidates", []) if c["site"] != row["website"]]
-                        if cands:
-                            pick = st.selectbox("Other possible websites (pick the right one)", ["(keep the current one)"] + [f"{c['site']} - {c['title'][:50]}" for c in cands],
-                                                key=f"pick_{ver}_{i}")
+                with cols[i % per_row]:
+                    with card():
+                        if row["logo_file"]:
+                            st.image(row["logo_file"], width=110)
                         else:
-                            pick = ""
-                        site = st.text_input("Official website", row["website"] or "", key=f"site_{ver}_{i}")
-                        hint = st.text_input("or a hint to search again (country, product, sector)", "", key=f"hint_{ver}_{i}",
-                                             help="Example: 'maritime analytics Netherlands'. The website search loops again with this hint.")
-                        url = st.text_input("Direct logo image URL", "", key=f"url_{ver}_{i}")
-                        up = st.file_uploader("or upload the logo", type=["png", "jpg", "jpeg", "webp"], key=f"up_{ver}_{i}")
-                        fx = {}
-                        if pick and not pick.startswith("(keep"):
-                            fx["website"] = pick.split(" - ")[0]
-                        elif site and site != (row["website"] or ""):
-                            fx["website"] = site
-                        if url:
-                            fx["logo_url"] = url
-                        if hint.strip():
-                            fx["hint"] = hint.strip()
-                        if up is not None:
-                            fx["logo_path"] = save_manual_logo(prep["work"], row["name"], up.getvalue())
-                        if fx:
-                            fx_new[row["name"]] = fx
+                            st.error("no logo")
+                        st.caption(f"{LEVEL_ICON[level]} **{row['name']}**  \n{row['slot']}  \n{why}")
+                        if row["name"] in shown_names:
+                            continue
+                        shown_names.add(row["name"])
+                        with st.expander("Fix", expanded=level == "missing" and not row["website"]):
+                            if not row["website"]:
+                                st.caption(row["website_from"])  # which search rounds were tried
+                            cands = [c for c in row.get("candidates", []) if c["site"] != row["website"]]
+                            if cands:
+                                pick = st.selectbox("Other possible websites (pick the right one)", ["(keep the current one)"] + [f"{c['site']} - {c['title'][:50]}" for c in cands],
+                                                    key=f"pick_{ver}_{i}")
+                            else:
+                                pick = ""
+                            site = st.text_input("Official website", row["website"] or "", key=f"site_{ver}_{i}")
+                            hint = st.text_input("or a hint to search again (country, product, sector)", "", key=f"hint_{ver}_{i}",
+                                                 help="Example: 'maritime analytics Netherlands'. The website search loops again with this hint.")
+                            url = st.text_input("Direct logo image URL", "", key=f"url_{ver}_{i}")
+                            up = st.file_uploader("or upload the logo", type=["png", "jpg", "jpeg", "webp"], key=f"up_{ver}_{i}")
+                            fx = {}
+                            if pick and not pick.startswith("(keep"):
+                                fx["website"] = pick.split(" - ")[0]
+                            elif site and site != (row["website"] or ""):
+                                fx["website"] = site
+                            if url:
+                                fx["logo_url"] = url
+                            if hint.strip():
+                                fx["hint"] = hint.strip()
+                            if up is not None:
+                                fx["logo_path"] = save_manual_logo(prep["work"], row["name"], up.getvalue())
+                            if fx:
+                                fx_new[row["name"]] = fx
             sig = json.dumps([names_new, fx_new], sort_keys=True)
             pending = bool(names_new or fx_new)
             st.caption("Logos are fetched automatically as soon as you change a name or fix a logo.")
@@ -384,7 +427,8 @@ if prep and stage == "review":
             for line in st.session_state.get("apply_report", []):
                 (st.error if line.startswith("❌") else st.success)(line)
 
-    with left:
+    # ---------------------------------------------------------------- left: the draft preview
+    with preview_box:
         st.subheader("Preview of the one-pager (draft)")
         exact = False
         if shutil.which("soffice") or shutil.which("libreoffice"):
@@ -396,15 +440,23 @@ if prep and stage == "review":
             img = draft_preview(prep, template, values, exact)
             with slot.container():
                 try:
-                    st.image(img, width="stretch")  # current Streamlit
+                    st.image(img, width=1000)
                 except Exception:
-                    st.image(img, use_container_width=True)  # older Streamlit
+                    st.image(img, width=1000)
                 st.caption(f"Draft drawn in {time.time() - t0:.1f}s. It is an approximate drawing; the final .pptx is created when you confirm.")
         except Exception as e:
             slot.error(f"The preview could not be drawn: {type(e).__name__}: {e}")
 
-    st.divider()
+    # ---------------------------------------------------------------- top: summary of where you stand
     still = [describe(k)[0] for k, v in values.items() if not v]
+    with summary:
+        m1, m2, m3 = st.columns(3)
+        m1.metric("Empty fields (will show N/A)", len(still))
+        m2.metric("Logos missing", logos_missing)
+        m3.metric("Changed by you", len(typed) + len(names_new) + len(fx_new))
+
+    # ---------------------------------------------------------------- bottom: confirm
+    st.divider()
     st.write(f"{len(still)} value(s) are still empty and will show N/A" + (": " + ", ".join(still) if still else "."))
     if st.button("Confirm and create the final one-pager", type="primary", key=f"build_{ver}"):
         use, go = prep, True
