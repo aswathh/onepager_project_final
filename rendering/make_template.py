@@ -23,6 +23,7 @@ from pptx.dml.color import RGBColor
 from pptx.enum.dml import MSO_FILL
 from pptx.enum.shapes import MSO_SHAPE_TYPE
 from pptx.enum.text import PP_ALIGN
+from pptx.oxml.ns import qn
 from pptx.util import Pt
 
 from rendering import fill_template as ft
@@ -31,6 +32,34 @@ from run_onepager import TO_SECTION_KEYS
 ROOT = Path(__file__).resolve().parent
 TEXT_KEYS = ("company_name", "website", "company_description", "product_name", "product_description")
 ROWS = ("gtm_partners", "key_customers", "main_competitors")
+
+
+# ------------------------------------------------------------------ hidden shapes (mc:AlternateContent)
+MC_NS = "http://schemas.openxmlformats.org/markup-compatibility/2006"
+_SHAPE_TAGS = {qn("p:sp"), qn("p:pic"), qn("p:graphicFrame"), qn("p:grpSp"), qn("p:cxnSp")}
+
+
+def unwrap_alternate_content(prs) -> int:
+    """PowerPoint hides some shapes (tables, pictures with effects) inside <mc:AlternateContent>; python-pptx cannot see them.
+    Replace each wrapper by the shapes it holds, so every table and logo of the sample is found."""
+    n = 0
+    for slide in prs.slides:
+        for ac in list(slide.shapes._spTree.iter(f"{{{MC_NS}}}AlternateContent")):
+            parent = ac.getparent()
+            if parent is None:
+                continue
+            pick = None
+            for branch in (ac.find(f"{{{MC_NS}}}Choice"), ac.find(f"{{{MC_NS}}}Fallback")):
+                if branch is not None and any(ch.tag in _SHAPE_TAGS for ch in branch):
+                    pick = branch
+                    break
+            kids = [ch for ch in pick if ch.tag in _SHAPE_TAGS] if pick is not None else []
+            idx = parent.index(ac)
+            parent.remove(ac)
+            for k, ch in enumerate(kids):
+                parent.insert(idx + k, ch)
+            n += 1
+    return n
 
 
 # ------------------------------------------------------------------ helpers
@@ -96,6 +125,33 @@ def _is_bar(sh, box, W, H) -> bool:
         return False
 
 
+def _has_cell_picture_fill(cell) -> bool:
+    tcPr = cell._tc.tcPr
+    return tcPr is not None and tcPr.find(qn("a:blipFill")) is not None
+
+
+def _clear_cell_picture_fill(cell) -> None:
+    tcPr = cell._tc.tcPr
+    if tcPr is not None:
+        for el in tcPr.findall(qn("a:blipFill")):
+            tcPr.remove(el)
+
+
+def keep_only_slide(prs, index: int = 0) -> None:
+    """The template is ONE slide. Drop every other slide (and the PowerPoint 'sections' that point at them, which would
+    make PowerPoint ask to repair the file), then make the kept slide slide 1."""
+    ids = list(prs.slides._sldIdLst)
+    if not 0 <= index < len(ids):
+        raise SystemExit(f"--slide {index + 1}: the file has only {len(ids)} slide(s)")
+    for i, sld in enumerate(ids):
+        if i != index:
+            prs.part.drop_rel(sld.rId)
+            prs.slides._sldIdLst.remove(sld)
+    for ext in prs.part._element.xpath("./p:extLst/p:ext"):
+        if ext.xpath(".//*[local-name()='sectionLst']"):
+            ext.getparent().remove(ext)
+
+
 # ------------------------------------------------------------------ step 1: tables (labels, values, logo rows) - for ANY labels
 def _slug(text: str) -> str:
     return re.sub(r"[^a-z0-9]+", "_", text.lower()).strip("_")
@@ -112,7 +168,9 @@ def tokenize_tables(prs) -> tuple[list[str], list, list[str]]:
     cells hold sample logos (or are empty slots) becomes a logo row {{logo:<key>[0..n]}}. Nothing of the sample data stays."""
     slide, W = prs.slides[0], prs.slide_width
     notes, slot_boxes, custom = [], [], []
-    for gf, box in _tables(slide):
+    tabs = _tables(slide)
+    notes.append(f"tables found on the slide: {len(tabs)}" + ("" if tabs else "   <-- NONE: the HQ/Funding/logo/product tables are not real tables"))
+    for gf, box in tabs:
         cells = list(_cells(gf, box))
         ncols = len(gf.table.columns)
         section = "company" if box[0] + box[2] / 2 < W / 2 else "product"
@@ -143,7 +201,7 @@ def tokenize_tables(prs) -> tuple[list[str], list, list[str]]:
                 slug = _slug(text)
                 if not slug:
                     continue
-                has_pic = any(ft._pictures_inside(slide, b) for _, b in slots)
+                has_pic = any(ft._pictures_inside(slide, b) or _has_cell_picture_fill(c) for c, b in slots)
                 if has_pic or (len(slots) >= 2 and all(not ft._clean(c.text_frame.text) for c, _ in slots)):
                     kind, key = "logo", f"{section}.{slug}"
                 else:
@@ -153,7 +211,11 @@ def tokenize_tables(prs) -> tuple[list[str], list, list[str]]:
                 for i, (c, b) in enumerate(slots):
                     for pic in ft._pictures_inside(slide, b):  # the sample logo of this company
                         pic._element.getparent().remove(pic._element)
+                    _clear_cell_picture_fill(c)  # logo used as the cell background instead of a picture
                     ft._set_text_keep_format(c.text_frame, "{{logo:" + f"{key}[{i}]" + "}}")
+                    for par in c.text_frame.paragraphs:  # small placeholder text, so an empty logo cell never makes the table grow
+                        for run in par.runs:
+                            run.font.size = Pt(7)
                 slot_boxes += [b for _, b in slots]
                 notes.append(f"logo row  {text!r:30} -> {key} ({len(slots)} slots)")
             else:
@@ -302,12 +364,54 @@ def add_missing_text_tokens(prs, lb) -> list[str]:
     return notes
 
 
+# ------------------------------------------------------------------ pipeline-ready copy (section keys)
+_TOKEN_RE = re.compile(r"\{\{\s*(logo:)?\s*([^{}]+?)\s*\}\}")
+
+
+def _section_token(m: re.Match) -> str:
+    """{{hq}} -> {{company.headquarters}}, {{logo:gtm_partners[0]}} -> {{logo:company.gtm_partners[0]}}; custom / already dotted keys stay."""
+    logo, key = m.group(1) or "", m.group(2)
+    base, idx = re.match(r"([^\[]*)(.*)", key).groups()
+    if "." in base:
+        return m.group(0)
+    full = "company.company_logo" if base == "company_logo" else TO_SECTION_KEYS.get(base)
+    return m.group(0) if full is None else "{{" + logo + full + idx + "}}"
+
+
+def to_pipeline_tokens(src: str | Path, dst: str | Path) -> Path:
+    """Copy of a token template whose placeholders use the keys of the sectioned schema ({{company.headquarters}} ...),
+    so run_onepager needs no template map at all."""
+    prs = Presentation(str(src))
+    unwrap_alternate_content(prs)
+    for sh, _ in ft._iter_shapes(prs.slides[0].shapes):
+        frames = []
+        if getattr(sh, "has_table", False) and sh.has_table:
+            frames = [c.text_frame for r in sh.table.rows for c in r.cells]
+        elif getattr(sh, "has_text_frame", False) and sh.has_text_frame:
+            frames = [sh.text_frame]
+        for tf in frames:
+            for p in tf.paragraphs:
+                for r in p.runs:
+                    if "{{" in r.text:
+                        r.text = _TOKEN_RE.sub(_section_token, r.text)
+    Path(dst).parent.mkdir(parents=True, exist_ok=True)
+    prs.save(str(dst))
+    return Path(dst)
+
+
 # ------------------------------------------------------------------ main
-def make_template(design: str | Path, out: str | Path | None = None) -> tuple[Path, list[str]]:
+def make_template(design: str | Path, out: str | Path | None = None, slide: int = 1, all_slides: bool = False) -> tuple[Path, list[str]]:
     design = Path(design)
     out = Path(out) if out else ROOT / "templates" / f"{design.stem}_template.pptx"
     prs = Presentation(str(design))
-    report, slot_boxes, custom = tokenize_tables(prs)
+    n_slides = len(prs.slides)
+    if not all_slides:
+        keep_only_slide(prs, slide - 1)  # the template is one slide (the one-pager)
+    wrapped = unwrap_alternate_content(prs)  # tables / pictures hidden inside mc:AlternateContent become visible
+    report = [f"input has {n_slides} slide(s); template keeps " + ("all of them" if all_slides else f"only slide {slide}"),
+              f"hidden shape wrappers (mc:AlternateContent) opened: {wrapped}"]
+    r, slot_boxes, custom = tokenize_tables(prs)
+    report += r
     n, lb = tokenize_logo(prs, slot_boxes)
     report += n + tokenize_texts(prs, lb) + add_missing_text_tokens(prs, lb)
     out.parent.mkdir(parents=True, exist_ok=True)
@@ -332,7 +436,13 @@ def make_template(design: str | Path, out: str | Path | None = None) -> tuple[Pa
 
 
 if __name__ == "__main__":
-    if len(sys.argv) < 2:
-        sys.exit(__doc__)
-    _, rep = make_template(sys.argv[1], sys.argv[2] if len(sys.argv) > 2 else None)
+    import argparse
+
+    ap = argparse.ArgumentParser(description="Turn a filled one-pager into a token template.")
+    ap.add_argument("design", help="the filled one-pager .pptx, e.g. tests/assets/assessli.pptx")
+    ap.add_argument("out", nargs="?", help="template to write (default templates/<name>_template.pptx)")
+    ap.add_argument("--slide", type=int, default=1, help="which slide of the file is the one-pager (default 1)")
+    ap.add_argument("--all-slides", action="store_true", help="keep every slide of the file (default: only the one-pager slide)")
+    a = ap.parse_args()
+    _, rep = make_template(a.design, a.out, slide=a.slide, all_slides=a.all_slides)
     print("\n".join(rep))
