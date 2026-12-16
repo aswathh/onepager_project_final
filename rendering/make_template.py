@@ -14,6 +14,7 @@ Tables and shapes inside groups are handled too.
 """
 from __future__ import annotations
 
+import copy
 import re
 import sys
 from pathlib import Path
@@ -39,26 +40,33 @@ MC_NS = "http://schemas.openxmlformats.org/markup-compatibility/2006"
 _SHAPE_TAGS = {qn("p:sp"), qn("p:pic"), qn("p:graphicFrame"), qn("p:grpSp"), qn("p:cxnSp")}
 
 
+def _unwrap_tree(tree) -> int:
+    n = 0
+    for ac in list(tree.iter(f"{{{MC_NS}}}AlternateContent")):
+        parent = ac.getparent()
+        if parent is None:
+            continue
+        pick = None
+        for branch in (ac.find(f"{{{MC_NS}}}Choice"), ac.find(f"{{{MC_NS}}}Fallback")):
+            if branch is not None and any(ch.tag in _SHAPE_TAGS for ch in branch):
+                pick = branch
+                break
+        kids = [ch for ch in pick if ch.tag in _SHAPE_TAGS] if pick is not None else []
+        idx = parent.index(ac)
+        parent.remove(ac)
+        for k, ch in enumerate(kids):
+            parent.insert(idx + k, ch)
+        n += 1
+    return n
+
+
 def unwrap_alternate_content(prs) -> int:
     """PowerPoint hides some shapes (tables, pictures with effects) inside <mc:AlternateContent>; python-pptx cannot see them.
-    Replace each wrapper by the shapes it holds, so every table and logo of the sample is found."""
+    Replace each wrapper by the shapes it holds, so every table and logo of the sample is found (slides AND their layouts)."""
     n = 0
     for slide in prs.slides:
-        for ac in list(slide.shapes._spTree.iter(f"{{{MC_NS}}}AlternateContent")):
-            parent = ac.getparent()
-            if parent is None:
-                continue
-            pick = None
-            for branch in (ac.find(f"{{{MC_NS}}}Choice"), ac.find(f"{{{MC_NS}}}Fallback")):
-                if branch is not None and any(ch.tag in _SHAPE_TAGS for ch in branch):
-                    pick = branch
-                    break
-            kids = [ch for ch in pick if ch.tag in _SHAPE_TAGS] if pick is not None else []
-            idx = parent.index(ac)
-            parent.remove(ac)
-            for k, ch in enumerate(kids):
-                parent.insert(idx + k, ch)
-            n += 1
+        n += _unwrap_tree(slide.shapes._spTree)
+        n += _unwrap_tree(slide.slide_layout.shapes._spTree)
     return n
 
 
@@ -152,6 +160,56 @@ def keep_only_slide(prs, index: int = 0) -> None:
             ext.getparent().remove(ext)
 
 
+def bake_layout_tables(prs, remove_from_layout: bool) -> int:
+    """Many company templates keep the TABLES (HQ / Funding / logo rows / product table with their labels) on the slide LAYOUT and put
+    the values on the slide as separate text placeholders and picture placeholders. The slide itself then has no table at all.
+    Copy those tables onto the slide (same position, behind everything) so the rest of the script sees them like normal tables."""
+    slide = prs.slides[0]
+    if _tables(slide):
+        return 0  # the slide has its own tables
+    tree = slide.shapes._spTree
+    next_id = max([int(i) for i in tree.xpath("//p:cNvPr/@id")] + [1]) + 1
+    moved = 0
+    for sh, box in list(ft._iter_shapes(slide.slide_layout.shapes)):
+        if not (getattr(sh, "has_table", False) and sh.has_table):
+            continue
+        el = copy.deepcopy(sh._element)
+        xf = el.find(qn("p:xfrm"))
+        if xf is not None:  # the absolute position (a table inside a layout group would otherwise jump)
+            off, ext = xf.find(qn("a:off")), xf.find(qn("a:ext"))
+            off.set("x", str(box[0])); off.set("y", str(box[1])); ext.set("cx", str(box[2])); ext.set("cy", str(box[3]))
+        el.xpath(".//p:cNvPr")[0].set("id", str(next_id))
+        next_id += 1
+        tree.insert(2, el)  # right after nvGrpSpPr / grpSpPr: behind every other shape
+        if remove_from_layout:
+            sh._element.getparent().remove(sh._element)
+        moved += 1
+    return moved
+
+
+def _remove_sample_shapes(slide, box):
+    """Delete the sample content lying on top of a table cell: text boxes / text placeholders holding the sample value and
+    pictures / picture placeholders holding a sample logo. Returns (number removed, (font size, alignment) of the removed text)."""
+    l, t, w, h = box
+    removed, style = 0, (None, None)
+    for sh, (sl, st, sw, shh) in list(ft._iter_shapes(slide.shapes)):
+        if sh.shape_type == MSO_SHAPE_TYPE.GROUP or (getattr(sh, "has_table", False) and sh.has_table):
+            continue
+        has_text = getattr(sh, "has_text_frame", False) and sh.has_text_frame and ft._clean(sh.text_frame.text) and "{{" not in sh.text_frame.text
+        if not (ft._is_picture(sh) or has_text):
+            continue
+        cx, cy = sl + sw / 2, st + shh / 2
+        if l <= cx <= l + w and t <= cy <= t + h:
+            if has_text and style == (None, None):
+                runs = [r for p in sh.text_frame.paragraphs for r in p.runs if r.text.strip()]
+                size = next((r.font.size for r in runs if r.font.size), None)
+                align = next((p.alignment for p in sh.text_frame.paragraphs if p.alignment is not None), None)
+                style = (size, align)
+            sh._element.getparent().remove(sh._element)
+            removed += 1
+    return removed, style
+
+
 # ------------------------------------------------------------------ step 1: tables (labels, values, logo rows) - for ANY labels
 def _slug(text: str) -> str:
     return re.sub(r"[^a-z0-9]+", "_", text.lower()).strip("_")
@@ -209,8 +267,7 @@ def tokenize_tables(prs) -> tuple[list[str], list, list[str]]:
                 custom.append(("logo:" if kind == "logo" else "") + key)
             if kind == "logo":
                 for i, (c, b) in enumerate(slots):
-                    for pic in ft._pictures_inside(slide, b):  # the sample logo of this company
-                        pic._element.getparent().remove(pic._element)
+                    _remove_sample_shapes(slide, b)  # sample logo (picture or picture placeholder) lying on this cell
                     _clear_cell_picture_fill(c)  # logo used as the cell background instead of a picture
                     ft._set_text_keep_format(c.text_frame, "{{logo:" + f"{key}[{i}]" + "}}")
                     for par in c.text_frame.paragraphs:  # small placeholder text, so an empty logo cell never makes the table grow
@@ -219,7 +276,17 @@ def tokenize_tables(prs) -> tuple[list[str], list, list[str]]:
                 slot_boxes += [b for _, b in slots]
                 notes.append(f"logo row  {text!r:30} -> {key} ({len(slots)} slots)")
             else:
+                style = (None, None)
+                for _c, _b in slots:  # sample value lying on the cell as a text box / text placeholder
+                    n_rm, st = _remove_sample_shapes(slide, _b)
+                    style = st if style == (None, None) else style
                 ft._set_text_keep_format(slots[0][0].text_frame, "{{" + key + "}}")
+                for par in slots[0][0].text_frame.paragraphs:  # keep the look the sample value had
+                    if style[1] is not None:
+                        par.alignment = style[1]
+                    for run in par.runs:
+                        if style[0] is not None:
+                            run.font.size = style[0]
                 notes.append(f"label     {text!r:30} -> {key}")
     return notes, slot_boxes, custom
 
@@ -408,8 +475,10 @@ def make_template(design: str | Path, out: str | Path | None = None, slide: int 
     if not all_slides:
         keep_only_slide(prs, slide - 1)  # the template is one slide (the one-pager)
     wrapped = unwrap_alternate_content(prs)  # tables / pictures hidden inside mc:AlternateContent become visible
+    baked = bake_layout_tables(prs, remove_from_layout=not all_slides)  # tables that live on the slide layout
     report = [f"input has {n_slides} slide(s); template keeps " + ("all of them" if all_slides else f"only slide {slide}"),
-              f"hidden shape wrappers (mc:AlternateContent) opened: {wrapped}"]
+              f"hidden shape wrappers (mc:AlternateContent) opened: {wrapped}",
+              f"tables found on the slide LAYOUT and moved onto the slide: {baked}"]
     r, slot_boxes, custom = tokenize_tables(prs)
     report += r
     n, lb = tokenize_logo(prs, slot_boxes)
