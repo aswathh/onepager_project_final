@@ -245,7 +245,7 @@ def _fit_one_line(tf, width, height=None, default=18.0, floor=6.0):
     size = next((r.font.size.pt for r in runs if r.font.size), default)
     text = "".join(r.text for r in runs)
     avail = max(width - 2 * 91440, 1) / 12700  # points; default cell / box margin 0.1 inch each side
-    fit = avail / (max(len(text), 1) * 0.52)
+    fit = avail / (max(len(text), 1) * 0.6)
     if height:
         fit = min(fit, max(height - 2 * 18000, 1) / 12700 / 1.25)
     new = max(floor, min(size, fit))
@@ -265,87 +265,92 @@ def _is_bold(cell) -> bool:
 
 
 def tokenize_tables(prs) -> tuple[list[str], list, list[str]]:
-    """Every label cell -> a placeholder in the value cell next to it. Known labels (ALIASES) get the standard key; a label the code
-    has never seen (e.g. 'Founded') gets {{company.founded}} / {{product.founded}} (left / right half of the slide). A row whose
-    cells hold sample logos (or are empty slots) becomes a logo row {{logo:<key>[0..n]}}. Nothing of the sample data stays."""
+    """Every label cell -> a placeholder in the value cell(s) next to it. Works ROW BY ROW: a label (known alias, or a bold cell) opens a
+    group and every cell after it, up to the next label of the SAME row, is its value / logo slot. (No global 'label column', so a value
+    cell merged across the columns that hold labels in another row - e.g. the Revenue value - still works.)
+    Known labels get the standard key; an unknown label (e.g. 'Founded') gets {{company.founded}} / {{product.founded}} (left / right half).
+    A group whose slots hold sample logos (or are empty) becomes a logo row {{logo:<key>[0..3]}}."""
     slide, W = prs.slides[0], prs.slide_width
     notes, slot_boxes, custom = [], [], []
     tabs = _tables(slide)
     notes.append(f"tables found on the slide: {len(tabs)}" + ("" if tabs else "   <-- NONE: the HQ/Funding/logo/product tables are not real tables"))
-    for gf, box in tabs:
-        cells = list(_cells(gf, box))
-        ncols = len(gf.table.columns)
-        section = "company" if box[0] + box[2] / 2 < W / 2 else "product"
-        known = {}
-        for ri, ci, cell, _cb, cs in cells:
-            text = ft._clean(cell.text_frame.text)
-            if not text or "{{" in text:
-                continue
-            if (k := ft._match_alias(text, ft.LOGO_ALIASES)):
-                known[(ri, ci)] = ("logo", k)
-            elif (k := ft._match_alias(text, ft.ALIASES)):
-                known[(ri, ci)] = ("val", k)
-        lcols = {ci for _ri, ci in known}  # the columns that hold labels in this table
-        if not lcols:
-            lcols = {ci for _ri, ci, cell, _cb, _cs in cells if _is_bold(cell)}
-        if not lcols and ncols >= 2:
-            lcols = {0}
-        for ri, ci, cell, _cb, cs in cells:
-            text = ft._clean(cell.text_frame.text)
-            if ci not in lcols or not text or "{{" in text:
-                continue
-            nxt = min([c for c in lcols if c > ci + cs - 1] or [ncols])
-            slots = [(c, b) for r_, c_, c, b, _ in cells if r_ == ri and ci + cs <= c_ < nxt]
-            if not slots:
-                continue
-            kind, key = known.get((ri, ci), (None, None))
-            if kind is None:  # a label the code does not know
-                slug = _slug(text)
-                if not slug:
-                    continue
-                has_pic = any(ft._pictures_inside(slide, b) or _has_cell_picture_fill(c) for c, b in slots)
-                if has_pic or (len(slots) >= 2 and all(not ft._clean(c.text_frame.text) for c, _ in slots)):
-                    kind, key = "logo", f"{section}.{slug}"
-                else:
-                    kind, key = "val", f"{section}.{slug}"
-                custom.append(("logo:" if kind == "logo" else "") + key)
-            if kind == "logo" and len(slots) < 4:  # ONE wide cell with the logos lying on it as separate pictures
-                area = _union([b for _, b in slots])
-                boxes = _logo_boxes(slide, area)
-                _remove_sample_shapes(slide, area)
-                for c, _b in slots:
-                    ft._set_text_keep_format(c.text_frame, "")
-                    _clear_cell_picture_fill(c)
-                for i, b in enumerate(boxes):
-                    tb = _add_box(slide, "logo:" + f"{key}[{i}]", b, 7, name=f"logo_slot_{key}_{i}")
-                    tb.text_frame.paragraphs[0].alignment = PP_ALIGN.CENTER
-                    tb.text_frame.vertical_anchor = MSO_ANCHOR.MIDDLE
-                slot_boxes += list(boxes)
-                notes.append(f"logo row  {text!r:30} -> {key} (1 wide cell -> 4 slots from the sample logos)")
-            elif kind == "logo":
-                for i, (c, b) in enumerate(slots):
-                    _remove_sample_shapes(slide, b)  # sample logo (picture or picture placeholder) lying on this cell
-                    _clear_cell_picture_fill(c)  # logo used as the cell background instead of a picture
-                    ft._set_text_keep_format(c.text_frame, "{{logo:" + f"{key}[{i}]" + "}}")
-                    for par in c.text_frame.paragraphs:  # small placeholder text, so an empty logo cell never makes the table grow
-                        for run in par.runs:
-                            run.font.size = Pt(7)
-                slot_boxes += [b for _, b in slots]
-                notes.append(f"logo row  {text!r:30} -> {key} ({len(slots)} slots)")
+
+    def process(g, section):
+        slots, kind, key, text = g["slots"], g["kind"], g["key"], g["text"]
+        if not slots or not key:
+            return
+        if kind == "new":  # a label the code does not know
+            has_pic = any(ft._pictures_inside(slide, b) or _has_cell_picture_fill(c) for c, b in slots)
+            if has_pic or (len(slots) >= 2 and all(not ft._clean(c.text_frame.text) for c, _ in slots)):
+                kind, key = "logo", f"{section}.{key}"
             else:
-                style = (None, None)
-                for _c, _b in slots:  # sample value lying on the cell as a text box / text placeholder
-                    n_rm, st = _remove_sample_shapes(slide, _b)
-                    style = st if style == (None, None) else style
-                ft._set_text_keep_format(slots[0][0].text_frame, "{{" + key + "}}")
-                for par in slots[0][0].text_frame.paragraphs:  # keep the look the sample value had
-                    if style[1] is not None:
-                        par.alignment = style[1]
+                kind, key = "val", f"{section}.{key}"
+            custom.append(("logo:" if kind == "logo" else "") + key)
+        if kind == "logo" and len(slots) < 4:  # ONE wide cell with the logos lying on it as separate pictures
+            area = _union([b for _, b in slots])
+            boxes = _logo_boxes(slide, area)
+            _remove_sample_shapes(slide, area)
+            for c, _b in slots:
+                ft._set_text_keep_format(c.text_frame, "")
+                _clear_cell_picture_fill(c)
+            for i, b in enumerate(boxes):
+                tb = _add_box(slide, "logo:" + f"{key}[{i}]", b, 7, name=f"logo_slot_{key}_{i}")
+                tb.text_frame.paragraphs[0].alignment = PP_ALIGN.CENTER
+                tb.text_frame.vertical_anchor = MSO_ANCHOR.MIDDLE
+            slot_boxes.extend(boxes)
+            notes.append(f"logo row  {text!r:30} -> {key} (1 wide cell -> 4 slots from the sample logos)")
+        elif kind == "logo":
+            for i, (c, b) in enumerate(slots):
+                _remove_sample_shapes(slide, b)  # sample logo (picture or picture placeholder) lying on this cell
+                _clear_cell_picture_fill(c)  # logo used as the cell background instead of a picture
+                ft._set_text_keep_format(c.text_frame, "{{logo:" + f"{key}[{i}]" + "}}")
+                for par in c.text_frame.paragraphs:  # small placeholder text, so an empty logo cell never makes the table grow
                     for run in par.runs:
-                        if style[0] is not None:
-                            run.font.size = style[0]
-                slot_boxes.append(slots[0][1])
-                notes.append(f"label     {text!r:30} -> {key}")
+                        run.font.size = Pt(7)
+            slot_boxes.extend(b for _, b in slots)
+            notes.append(f"logo row  {text!r:30} -> {key} ({len(slots)} slots)")
+        else:
+            style = (None, None)
+            for _c, _b in slots:  # sample value lying on the cell as a text box / text placeholder
+                _n, st = _remove_sample_shapes(slide, _b)
+                style = st if style == (None, None) else style
+            ft._set_text_keep_format(slots[0][0].text_frame, "{{" + key + "}}")
+            for par in slots[0][0].text_frame.paragraphs:  # keep the look the sample value had
+                if style[1] is not None:
+                    par.alignment = style[1]
+                for run in par.runs:
+                    if style[0] is not None:
+                        run.font.size = style[0]
+            slot_boxes.append(slots[0][1])
+            notes.append(f"label     {text!r:30} -> {key}")
+
+    for gf, box in tabs:
+        section = "company" if box[0] + box[2] / 2 < W / 2 else "product"
+        rows: dict[int, list] = {}
+        for ri, ci, cell, cb, _cs in _cells(gf, box):
+            rows.setdefault(ri, []).append((ci, cell, cb))
+        for ri in sorted(rows):
+            groups, cur = [], None
+            for ci, cell, cb in sorted(rows[ri], key=lambda x: x[0]):
+                text = ft._clean(cell.text_frame.text)
+                if "{{" in text:  # already a token
+                    cur = None
+                    continue
+                kind = key = None
+                if text:
+                    if (k := ft._match_alias(text, ft.LOGO_ALIASES)):
+                        kind, key = "logo", k
+                    elif (k := ft._match_alias(text, ft.ALIASES)):
+                        kind, key = "val", k
+                    elif _is_bold(cell) and len(text) <= 40 and _slug(text) and (cur is None or cur["slots"]):
+                        kind, key = "new", _slug(text)
+                if kind:
+                    cur = {"kind": kind, "key": key, "text": text, "slots": []}
+                    groups.append(cur)
+                elif cur is not None:
+                    cur["slots"].append((cell, cb))
+            for g in groups:
+                process(g, section)
     return notes, slot_boxes, custom
 
 
@@ -384,7 +389,10 @@ def _logo_tops(slide, W) -> list[int]:
 def _right_top(right_tables, slot_boxes, W, H) -> int:
     """where the product DETAILS start on the right: the first row that holds a value. A product table often starts with the coloured
     name bar and the description as its first (merged) rows, so the table top is too high."""
-    vals = [b[1] for b in slot_boxes if b[0] + b[2] / 2 >= W / 2]
+    def inside(b, t):  # the value cell belongs to table t: centre inside it AND it does not start left of the table (a wide left cell does not count)
+        return t[0] - W * 0.01 <= b[0] and t[0] <= b[0] + b[2] / 2 <= t[0] + t[2] and t[1] <= b[1] + b[3] / 2 <= t[1] + t[3]
+
+    vals = [b[1] for b in slot_boxes if any(inside(b, t) for t in right_tables)]  # value cells of the tables on the right
     if vals:
         return int(min(vals))
     return int(min((b[1] for b in right_tables), default=H * 0.43))
@@ -423,7 +431,7 @@ def tokenize_texts(prs, lb, slot_boxes=()) -> list[str]:
         notes.append(f"{key:20} <- shape {t['sh'].name!r} ({why}); old text was {t['text'][:30]!r}")
 
     top_left = [t for t in texts if t["cx"] < W / 2 and t["cy"] < info_top]
-    urls = [t for t in top_left if ft.URL_TEXT_RE.search(t["text"]) and len(t["text"]) < 80]
+    urls = [t for t in texts if t["cx"] < W / 2 and t["cy"] < logos_top and ft.URL_TEXT_RE.search(t["text"]) and len(t["text"]) < 80]
     if urls:
         put("website", min(urls, key=lambda t: t["box"][1]), "text that looks like a URL")
     names = [t for t in top_left if id(t["sh"]) not in used and len(t["text"]) <= 60]
@@ -619,7 +627,7 @@ def fit_tokens(prs) -> int:
                 continue
             _default_size(cell.text_frame, 10)
             if not any(k in t for k in _MULTILINE):
-                _fit_one_line(cell.text_frame, cb[2], cb[3], default=10.0)
+                _fit_one_line(cell.text_frame, cb[2], cb[3], default=10.0, floor=5.0 if "logo:" in t else 6.0)
             if cell.vertical_anchor is None:
                 cell.vertical_anchor = MSO_ANCHOR.MIDDLE
             n += 1
@@ -627,14 +635,14 @@ def fit_tokens(prs) -> int:
         if not (getattr(sh, "has_text_frame", False) and sh.has_text_frame) or (getattr(sh, "has_table", False) and sh.has_table):
             continue
         t = sh.text_frame.text
-        if "{{" not in t or "logo:" in t:
+        if "{{" not in t:
             continue
         tf = sh.text_frame
         if sh.is_placeholder:
             _no_bullet(tf)
         _default_size(tf, 12)
         if not any(k in t for k in _MULTILINE):
-            _fit_one_line(tf, b[2], None, default=12.0)
+            _fit_one_line(tf, b[2], None, default=12.0, floor=5.0 if "logo:" in t else 6.0)
         if tf.vertical_anchor is None:
             tf.vertical_anchor = MSO_ANCHOR.MIDDLE
         n += 1
