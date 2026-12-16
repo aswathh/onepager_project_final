@@ -649,7 +649,7 @@ def fit_tokens(prs) -> int:
     return n
 
 
-# ------------------------------------------------------------------ main
+# ------------------------------------------------------------------main
 def make_template(design: str | Path, out: str | Path | None = None, slide: int = 1, all_slides: bool = False) -> tuple[Path, list[str]]:
     design = Path(design)
     out = Path(out) if out else ROOT / "templates" / f"{design.stem}_template.pptx"
