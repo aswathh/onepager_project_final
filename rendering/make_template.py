@@ -6,8 +6,6 @@ make_template.py - turn a REAL, filled company one-pager (or any designed slide)
 What it does (your input file is never changed):
   * every table label - known ones AND new ones like 'Founded' (HQ, Employees, Funding, Revenue, Vertical Market ... Model/s, GTM Partners ...) -> the value cell next to it
     becomes {{hq}}, {{employees}} ...; the logo rows get {{logo:gtm_partners[0..3]}} and the sample logo pictures are removed
-  * a logo row made of ONE wide cell is turned into a real grid: the wide cell is split into 4 equal columns (with borders), so every
-    logo row has its own 4 cells and one placeholder in each
   * the company logo picture -> {{logo:company_logo}}
   * company name / website / company description / product name / product description: the real text on the slide is found by
     POSITION and replaced by the placeholder (the old text is gone, nothing is left behind)
@@ -17,6 +15,7 @@ Tables and shapes inside groups are handled too.
 from __future__ import annotations
 
 import copy
+import json
 import re
 import sys
 from pathlib import Path
@@ -33,9 +32,16 @@ from rendering import fill_template as ft
 from run_onepager import TO_SECTION_KEYS
 
 ROOT = Path(__file__).resolve().parent
+_MAP: dict = {"labels": {}, "logo_rows": {}, "shapes": {}}  # what the pipeline needs to know about THIS template (written next to it as .map.json)
+
+
+def _sec(key: str) -> str:
+    """standard key -> the key of the sectioned schema ('hq' -> 'company.headquarters'); custom keys are already 'company.x' / 'product.x'"""
+    return key if "." in key else TO_SECTION_KEYS.get(key, key)
+
+
 TEXT_KEYS = ("company_name", "website", "company_description", "product_name", "product_description")
 ROWS = ("gtm_partners", "key_customers", "main_competitors")
-LOGO_SLOTS = 4  # logos per row
 
 
 # ------------------------------------------------------------------ hidden shapes (mc:AlternateContent)
@@ -229,7 +235,7 @@ def _union(boxes):
     return (l, t, max(b[0] + b[2] for b in boxes) - l, max(b[1] + b[3] for b in boxes) - t)
 
 
-def _logo_boxes(slide, area, n=LOGO_SLOTS):
+def _logo_boxes(slide, area, n=4):
     """The n logo slots of a row whose cells are ONE wide cell: the boxes of the sample logos lying on it (left to right) when there
     are exactly n, else the area split into n equal parts."""
     pics = sorted([b for sh, b, txt in _sample_shapes(slide, area) if not txt], key=lambda b: b[0])
@@ -257,7 +263,7 @@ def _fit_one_line(tf, width, height=None, default=18.0, floor=6.0):
             r.font.size = Pt(int(new * 2) / 2)
 
 
-# ------------------------------------------------------------------ table rows: label groups
+# ------------------------------------------------------------------ step 1: tables (labels, values, logo rows) - for ANY labels
 def _slug(text: str) -> str:
     return re.sub(r"[^a-z0-9]+", "_", text.lower()).strip("_")
 
@@ -267,143 +273,6 @@ def _is_bold(cell) -> bool:
     return bool(runs) and all(r.font.bold for r in runs)
 
 
-def _row_groups(items) -> list[dict]:
-    """One table row -> groups. A label (known alias, or a bold cell) opens a group and every cell after it, up to the next label of the
-    SAME row, is its value / logo slot. items = [(col, cell, box, colspan)]."""
-    groups, cur = [], None
-    for ci, cell, cb, cs in sorted(items, key=lambda x: x[0]):
-        text = ft._clean(cell.text_frame.text)
-        if "{{" in text:  # already a token
-            cur = None
-            continue
-        kind = key = None
-        if text:
-            if (k := ft._match_alias(text, ft.LOGO_ALIASES)):
-                kind, key = "logo", k
-            elif (k := ft._match_alias(text, ft.ALIASES)):
-                kind, key = "val", k
-            elif _is_bold(cell) and len(text) <= 40 and _slug(text) and (cur is None or cur["slots"]):
-                kind, key = "new", _slug(text)
-        if kind:
-            cur = {"kind": kind, "key": key, "text": text, "slots": [], "cis": [], "spans": []}
-            groups.append(cur)
-        elif cur is not None:
-            cur["slots"].append((cell, cb))
-            cur["cis"].append(ci)
-            cur["spans"].append(cs)
-    return groups
-
-
-def _rows_of(gf, box) -> dict:
-    rows: dict[int, list] = {}
-    for ri, ci, cell, cb, cs in _cells(gf, box):
-        rows.setdefault(ri, []).append((ci, cell, cb, cs))
-    return rows
-
-
-# ------------------------------------------------------------------ step 0: logo rows made of ONE wide cell -> a real grid of 4 cells
-def _blank_tc(tc) -> None:
-    """empty the text of a copied <a:tc>, keep its borders / fill / paragraph look"""
-    body = tc.find(qn("a:txBody"))
-    if body is None:
-        return
-    paras = body.findall(qn("a:p"))
-    for p in paras[1:]:
-        body.remove(p)
-    for el in list(paras[0]):
-        if el.tag in (qn("a:r"), qn("a:br"), qn("a:fld")):
-            paras[0].remove(el)
-
-
-def _split_columns(gf, ci: int, cs: int, logo_rows: set, n: int = LOGO_SLOTS) -> bool:
-    """Replace the column span [ci, ci+cs) of the table by n equal real columns. Logo rows get n independent cells, every other row
-    keeps its one cell, merged across the n new columns (so the rest of the table looks exactly the same)."""
-    tbl = gf._element.graphic.graphicData.tbl
-    trs = tbl.findall(qn("a:tr"))
-    grid = tbl.find(qn("a:tblGrid"))
-    gcs = grid.findall(qn("a:gridCol"))
-    if ci + cs > len(gcs):
-        return False
-    for tr in trs:  # only touch a table whose span is ONE (merged) cell in every row
-        tcs = tr.findall(qn("a:tc"))
-        if len(tcs) < ci + cs or tcs[ci].get("hMerge") == "1":
-            return False
-        if any(tc.get("hMerge") != "1" for tc in tcs[ci + 1:ci + cs]) or int(tcs[ci].get("gridSpan", "1")) != cs:
-            return False
-    total = sum(int(g.get("w")) for g in gcs[ci:ci + cs])
-    w = total // n
-    new_cols = []
-    for i in range(n):
-        gc = copy.deepcopy(gcs[ci])
-        for ext in gc.findall(qn("a:extLst")):  # column ids must stay unique
-            gc.remove(ext)
-        gc.set("w", str(w if i < n - 1 else total - w * (n - 1)))
-        new_cols.append(gc)
-    pos = list(grid).index(gcs[ci])
-    for g in gcs[ci:ci + cs]:
-        grid.remove(g)
-    for k, gc in enumerate(new_cols):
-        grid.insert(pos + k, gc)
-
-    for ri, tr in enumerate(trs):
-        tcs = tr.findall(qn("a:tc"))
-        origin, olds = tcs[ci], tcs[ci:ci + cs]
-        at = list(tr).index(origin)
-        copies = []
-        if ri in logo_rows:
-            for _ in range(n):
-                c = copy.deepcopy(origin)
-                for a in ("gridSpan", "rowSpan", "hMerge", "vMerge"):
-                    c.attrib.pop(a, None)
-                _blank_tc(c)
-                copies.append(c)
-        else:
-            keep = copy.deepcopy(origin)
-            keep.set("gridSpan", str(n))
-            copies.append(keep)
-            for _ in range(n - 1):
-                c = copy.deepcopy(origin)
-                for a in ("gridSpan", "rowSpan", "vMerge"):
-                    c.attrib.pop(a, None)
-                c.set("hMerge", "1")
-                _blank_tc(c)
-                copies.append(c)
-        for o in olds:
-            tr.remove(o)
-        for k, c in enumerate(copies):
-            tr.insert(at + k, c)
-    return True
-
-
-def split_logo_columns(prs, n: int = LOGO_SLOTS) -> list[str]:
-    """A logo row whose logo area is ONE wide cell (the sample logos simply lie on it) is turned into a grid of n real cells, so
-    every logo gets its own cell and its own placeholder. A table that already has n (or more) cells per logo row is left alone."""
-    slide, notes = prs.slides[0], []
-    for gf, box in _tables(slide):
-        found = {}  # row -> (col, span, box)
-        for ri, items in _rows_of(gf, box).items():
-            for g in _row_groups(items):
-                if g["kind"] == "val" or len(g["slots"]) != 1:
-                    continue
-                cell, cb = g["slots"][0]
-                if g["kind"] == "logo" or ft._pictures_inside(slide, cb) or _has_cell_picture_fill(cell):
-                    found[ri] = (g["cis"][0], g["spans"][0], cb)
-        if not found:
-            continue
-        if len({(c, s) for c, s, _ in found.values()}) != 1:
-            notes.append(f"table {gf.name!r}: the logo rows do not share the same wide cell - not split")
-            continue
-        ci, cs, _b = next(iter(found.values()))
-        for _c, _s, b in found.values():  # the sample logos lying on those cells go away
-            _remove_sample_shapes(slide, b)
-        if _split_columns(gf, ci, cs, set(found), n):
-            notes.append(f"logo grid: table {gf.name!r}: {len(found)} logo row(s) had ONE wide cell -> split into {n} real columns")
-        else:
-            notes.append(f"table {gf.name!r}: the wide logo cell could not be split (merged differently in other rows) - placeholders are put on top of it")
-    return notes
-
-
-# ------------------------------------------------------------------ step 1: tables (labels, values, logo rows) - for ANY labels
 def tokenize_tables(prs) -> tuple[list[str], list, list[str]]:
     """Every label cell -> a placeholder in the value cell(s) next to it. Works ROW BY ROW: a label (known alias, or a bold cell) opens a
     group and every cell after it, up to the next label of the SAME row, is its value / logo slot. (No global 'label column', so a value
@@ -426,7 +295,7 @@ def tokenize_tables(prs) -> tuple[list[str], list, list[str]]:
             else:
                 kind, key = "val", f"{section}.{key}"
             custom.append(("logo:" if kind == "logo" else "") + key)
-        if kind == "logo" and len(slots) < LOGO_SLOTS:  # could not be split into a grid: placeholders lie on top of the wide cell
+        if kind == "logo" and len(slots) < 4:  # ONE wide cell with the logos lying on it as separate pictures
             area = _union([b for _, b in slots])
             boxes = _logo_boxes(slide, area)
             _remove_sample_shapes(slide, area)
@@ -437,20 +306,20 @@ def tokenize_tables(prs) -> tuple[list[str], list, list[str]]:
                 tb = _add_box(slide, "logo:" + f"{key}[{i}]", b, 7, name=f"logo_slot_{key}_{i}")
                 tb.text_frame.paragraphs[0].alignment = PP_ALIGN.CENTER
                 tb.text_frame.vertical_anchor = MSO_ANCHOR.MIDDLE
+                _MAP["shapes"][tb.name] = "logo:" + f"{_sec(key)}[{i}]"
             slot_boxes.extend(boxes)
-            notes.append(f"logo row  {text!r:30} -> {key} ({len(slots)} cell(s) -> {LOGO_SLOTS} placeholders on top)")
+            notes.append(f"logo row  {text!r:30} -> {key} (1 wide cell -> 4 slots from the sample logos)")
         elif kind == "logo":
             for i, (c, b) in enumerate(slots):
                 _remove_sample_shapes(slide, b)  # sample logo (picture or picture placeholder) lying on this cell
                 _clear_cell_picture_fill(c)  # logo used as the cell background instead of a picture
                 ft._set_text_keep_format(c.text_frame, "{{logo:" + f"{key}[{i}]" + "}}")
                 for par in c.text_frame.paragraphs:  # small placeholder text, so an empty logo cell never makes the table grow
-                    par.alignment = PP_ALIGN.CENTER
                     for run in par.runs:
                         run.font.size = Pt(7)
-                c.vertical_anchor = MSO_ANCHOR.MIDDLE
             slot_boxes.extend(b for _, b in slots)
-            notes.append(f"logo row  {text!r:30} -> {key} ({len(slots)} cells, one placeholder in each)")
+            _MAP["logo_rows"][text] = _sec(key)
+            notes.append(f"logo row  {text!r:30} -> {key} ({len(slots)} slots)")
         else:
             style = (None, None)
             for _c, _b in slots:  # sample value lying on the cell as a text box / text placeholder
@@ -464,13 +333,35 @@ def tokenize_tables(prs) -> tuple[list[str], list, list[str]]:
                     if style[0] is not None:
                         run.font.size = style[0]
             slot_boxes.append(slots[0][1])
+            _MAP["labels"][text] = _sec(key)
             notes.append(f"label     {text!r:30} -> {key}")
 
     for gf, box in tabs:
         section = "company" if box[0] + box[2] / 2 < W / 2 else "product"
-        rows = _rows_of(gf, box)
+        rows: dict[int, list] = {}
+        for ri, ci, cell, cb, _cs in _cells(gf, box):
+            rows.setdefault(ri, []).append((ci, cell, cb))
         for ri in sorted(rows):
-            for g in _row_groups(rows[ri]):
+            groups, cur = [], None
+            for ci, cell, cb in sorted(rows[ri], key=lambda x: x[0]):
+                text = ft._clean(cell.text_frame.text)
+                if "{{" in text:  # already a token
+                    cur = None
+                    continue
+                kind = key = None
+                if text:
+                    if (k := ft._match_alias(text, ft.LOGO_ALIASES)):
+                        kind, key = "logo", k
+                    elif (k := ft._match_alias(text, ft.ALIASES)):
+                        kind, key = "val", k
+                    elif _is_bold(cell) and len(text) <= 40 and _slug(text) and (cur is None or cur["slots"]):
+                        kind, key = "new", _slug(text)
+                if kind:
+                    cur = {"kind": kind, "key": key, "text": text, "slots": []}
+                    groups.append(cur)
+                elif cur is not None:
+                    cur["slots"].append((cell, cb))
+            for g in groups:
                 process(g, section)
     return notes, slot_boxes, custom
 
@@ -641,6 +532,33 @@ def add_missing_text_tokens(prs, lb, slot_boxes=()) -> list[str]:
     return notes
 
 
+def _collect_shape_map(prs) -> None:
+    """Text shapes that are exactly one {{token}} (name, website, descriptions, product name, company logo): the map names them, so every
+    shape needs its own name."""
+    slide, seen = prs.slides[0], set()
+    for sh, _b in ft._iter_shapes(slide.shapes):
+        if not (getattr(sh, "has_text_frame", False) and sh.has_text_frame) or (getattr(sh, "has_table", False) and sh.has_table):
+            continue
+        m = re.fullmatch(r"\s*\{\{\s*(logo:)?\s*(\w+)\s*\}\}\s*", sh.text_frame.text)
+        if not m:
+            continue
+        base = m.group(2)
+        if m.group(1):
+            key = "logo:company.company_logo" if base == "company_logo" else None
+        else:
+            key = TO_SECTION_KEYS.get(base)
+        if not key:
+            continue
+        name = sh.name or base
+        n = 1
+        while name in seen:
+            n += 1
+            name = f"{sh.name or base}_{n}"
+        sh.name = name
+        seen.add(name)
+        _MAP["shapes"][name] = key
+
+
 # ------------------------------------------------------------------ pipeline-ready copy (section keys)
 _TOKEN_RE = re.compile(r"\{\{\s*(logo:)?\s*([^{}]+?)\s*\}\}")
 
@@ -739,8 +657,7 @@ def _default_size(tf, size: float) -> None:
 
 def fit_tokens(prs) -> int:
     """Make every placeholder look like the sample value it replaced: a font size when the sample inherited one, one line for short
-    tokens (a 16-pt '{{employees}}' in a narrow cell would wrap), no inherited bullet, vertically centred.
-    The {{logo:..}} cells keep their small size and may wrap on two lines (they sit in a grid cell)."""
+    tokens (a 16-pt '{{employees}}' in a narrow cell would wrap), no inherited bullet, vertically centred."""
     slide, n = prs.slides[0], 0
     for gf, box in _tables(slide):
         for _ri, _ci, cell, cb, _cs in _cells(gf, box):
@@ -748,8 +665,8 @@ def fit_tokens(prs) -> int:
             if "{{" not in t:
                 continue
             _default_size(cell.text_frame, 10)
-            if not any(k in t for k in _MULTILINE) and "{{logo:" not in t:
-                _fit_one_line(cell.text_frame, cb[2], cb[3], default=10.0, floor=6.0)
+            if not any(k in t for k in _MULTILINE):
+                _fit_one_line(cell.text_frame, cb[2], cb[3], default=10.0, floor=5.0 if "logo:" in t else 6.0)
             if cell.vertical_anchor is None:
                 cell.vertical_anchor = MSO_ANCHOR.MIDDLE
             n += 1
@@ -771,11 +688,12 @@ def fit_tokens(prs) -> int:
     return n
 
 
-# ------------------------------------------------------------------main
+# ------------------------------------------------------------------ main
 def make_template(design: str | Path, out: str | Path | None = None, slide: int = 1, all_slides: bool = False) -> tuple[Path, list[str]]:
     design = Path(design)
     out = Path(out) if out else ROOT / "templates" / f"{design.stem}_template.pptx"
     prs = Presentation(str(design))
+    _MAP.update({"labels": {}, "logo_rows": {}, "shapes": {}})
     n_slides = len(prs.slides)
     if not all_slides:
         keep_only_slide(prs, slide - 1)  # the template is one slide (the one-pager)
@@ -784,18 +702,21 @@ def make_template(design: str | Path, out: str | Path | None = None, slide: int 
     report = [f"input has {n_slides} slide(s); template keeps " + ("all of them" if all_slides else f"only slide {slide}"),
               f"hidden shape wrappers (mc:AlternateContent) opened: {wrapped}",
               f"tables found on the slide LAYOUT and moved onto the slide: {baked}"]
-    report += split_logo_columns(prs)  # one wide logo cell -> a grid of 4 real cells per row
     r, slot_boxes, custom = tokenize_tables(prs)
     report += r
     n, lb = tokenize_logo(prs, slot_boxes)
     report += n + tokenize_texts(prs, lb, slot_boxes) + add_missing_text_tokens(prs, lb, slot_boxes)
     report += remove_leftover_samples(prs)
     report.append(f"token text fitted to its box: {fit_tokens(prs)} placeholders")
+    _collect_shape_map(prs)
     out.parent.mkdir(parents=True, exist_ok=True)
     prs.save(str(out))
+    map_path = out.with_suffix(".map.json")  # the pipeline reads <template>.map.json: it then needs no guessing of its own
+    json.dump(_MAP, open(map_path, "w", encoding="utf-8"), indent=2, ensure_ascii=False)
+    report.append(f"map written -> {map_path}  ({len(_MAP['labels'])} labels, {len(_MAP['logo_rows'])} logo rows, {len(_MAP['shapes'])} shapes)")
 
     have = tokens_in(prs)
-    wanted = (set(TO_SECTION_KEYS) - set(ROWS)) | {"logo:company_logo"} | {f"logo:{r}[{i}]" for r in ROWS for i in range(LOGO_SLOTS)}
+    wanted = (set(TO_SECTION_KEYS) - set(ROWS)) | {"logo:company_logo"} | {f"logo:{r}[{i}]" for r in ROWS for i in range(4)}
     missing = sorted(wanted - have)
     if custom:
         report.append("\nCUSTOM placeholders (labels the code did not know; add these fields to schemas/field_definitions.py so they get filled): " + ", ".join(custom))
