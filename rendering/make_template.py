@@ -666,6 +666,57 @@ def copy_cell_fill_to_shapes(prs) -> list[str]:
     return notes
 
 
+# ------------------------------------------------------------------ footer / header graphics that live on the layout or the master
+def bake_layout_graphics(prs) -> list[str]:
+    """Footer texts ('intel', 'AI ISV Partnerships', 'Intel Confidential', page number), header logos and lines are often NOT on the slide but on its
+    layout / master. PowerPoint draws them, but any tool that only reads the slide (the app's quick draft preview) does not. Copy these plain
+    shapes onto the slide (same place, behind everything, renamed layout_* / master_*) and switch off 'show background graphics' on the slide
+    so nothing is drawn twice. Placeholders (they only exist where the slide has them) are not touched."""
+    slide = prs.slides[0]
+    layout = slide.slide_layout
+    master = layout.slide_master
+    if slide._element.get("showMasterSp") == "0":
+        return []  # the slide already hides them
+    sources = []
+    if layout._element.get("showMasterSp") != "0":
+        sources.append(("master", master))
+    sources.append(("layout", layout))
+    tree = slide.shapes._spTree
+    next_id = max([int(i) for i in tree.xpath("//p:cNvPr/@id")] + [1]) + 1
+    taken, notes, insert_at = {sh.name for sh in slide.shapes}, [], 2
+    for where, part_owner in sources:
+        for el in list(part_owner.shapes._spTree):
+            if el.tag not in _SHAPE_TAGS or el.tag == qn("p:graphicFrame"):
+                continue
+            if el.xpath(".//p:nvPr/p:ph"):
+                continue  # a placeholder
+            new = copy.deepcopy(el)
+            for ns_el in new.iter():  # pictures / links: the slide needs its own relationships to the same image parts
+                for att, rid in list(ns_el.attrib.items()):
+                    if att.startswith("{http://schemas.openxmlformats.org/officeDocument/2006/relationships}") and rid in part_owner.part.rels:
+                        rel = part_owner.part.rels[rid]
+                        new_rid = (slide.part.relate_to(rel.target_ref, rel.reltype, is_external=True) if rel.is_external
+                                   else slide.part.relate_to(rel.target_part, rel.reltype))
+                        ns_el.set(att, new_rid)
+            for c in new.xpath(".//p:cNvPr"):  # unique ids and names (the map finds shapes by name)
+                c.set("id", str(next_id))
+                next_id += 1
+                nm = f"{where}_{c.get('name') or 'shape'}"
+                k = 1
+                while nm in taken:
+                    k += 1
+                    nm = f"{where}_{c.get('name') or 'shape'}_{k}"
+                taken.add(nm)
+                c.set("name", nm)
+            tree.insert(insert_at, new)
+            insert_at += 1
+            notes.append(new.xpath(".//p:cNvPr/@name")[0])
+    if notes:
+        slide._element.set("showMasterSp", "0")
+        return [f"layout / master graphics copied onto the slide: {len(notes)} ({', '.join(notes[:6])}{' ...' if len(notes) > 6 else ''})"]
+    return []
+
+
 # ------------------------------------------------------------------ step 5: clean-up
 def _token_regions(slide):
     """boxes of everything that now holds a {{token}}: table cells and text boxes"""
@@ -781,6 +832,8 @@ def make_template(design: str | Path, out: str | Path | None = None, slide: int 
     report += remove_leftover_samples(prs)
     report += copy_cell_fill_to_shapes(prs)
     report.append(f"token text fitted to its box: {fit_tokens(prs)} placeholders")
+    if not all_slides:  # other slides would still need the layout graphics
+        report += bake_layout_graphics(prs)
     _collect_shape_map(prs)
     out.parent.mkdir(parents=True, exist_ok=True)
     prs.save(str(out))
