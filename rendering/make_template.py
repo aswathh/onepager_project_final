@@ -594,6 +594,78 @@ def to_pipeline_tokens(src: str | Path, dst: str | Path) -> Path:
     return Path(dst)
 
 
+# ------------------------------------------------------------------ coloured table cells (e.g. the blue product-name bar)
+def _theme_rgb(prs, name: str):
+    """RGB of a theme colour name ('accent1', 'dk1' ...) from the presentation theme, or None"""
+    from pptx.opc.constants import RELATIONSHIP_TYPE as RT
+    try:
+        theme = prs.slide_masters[0].part.part_related_by(RT.THEME)
+        root = etree_fromstring(theme.blob)
+        ns = {"a": "http://schemas.openxmlformats.org/drawingml/2006/main"}
+        el = root.find(f".//a:clrScheme/a:{name}", ns)
+        c = el[0]
+        return c.get("val") if c.tag.endswith("srgbClr") else c.get("lastClr")
+    except Exception:
+        return None
+
+
+def etree_fromstring(blob):
+    from lxml import etree
+    return etree.fromstring(blob)
+
+
+_THEME_NAMES = {"ACCENT_1": "accent1", "ACCENT_2": "accent2", "ACCENT_3": "accent3", "ACCENT_4": "accent4", "ACCENT_5": "accent5",
+                "ACCENT_6": "accent6", "DARK_1": "dk1", "DARK_2": "dk2", "LIGHT_1": "lt1", "LIGHT_2": "lt2", "TEXT_1": "dk1",
+                "TEXT_2": "dk2", "BACKGROUND_1": "lt1", "BACKGROUND_2": "lt2"}
+
+
+def _cell_fill_rgb(prs, cell):
+    """solid fill colour of a table cell as 'RRGGBB' (theme colours are resolved), or None when the cell has no explicit solid fill"""
+    try:
+        if cell.fill.type != MSO_FILL.SOLID:
+            return None
+        fc = cell.fill.fore_color
+        try:
+            return str(fc.rgb)
+        except Exception:
+            base = _theme_rgb(prs, _THEME_NAMES.get(getattr(fc.theme_color, "name", ""), "accent1"))
+            if not base:
+                return None
+            r, g, b = (int(base[i:i + 2], 16) for i in (0, 2, 4))
+            br = fc.brightness or 0
+            f = (lambda c: int(c + (255 - c) * br)) if br > 0 else (lambda c: int(c * (1 + br)))
+            return "%02X%02X%02X" % (f(r), f(g), f(b))
+    except Exception:
+        return None
+
+
+def copy_cell_fill_to_shapes(prs) -> list[str]:
+    """A text shape lying on a coloured table cell (the blue product-name bar) gets the cell's colour and the cell's size itself. It looks the
+    same in PowerPoint, but any viewer that draws shape fills but not cell fills (the app's quick draft preview) now shows the colour too."""
+    slide, notes = prs.slides[0], []
+    cells = [(cb, rgb) for gf, box in _tables(slide) for _ri, _ci, cell, cb, _cs in _cells(gf, box) if (rgb := _cell_fill_rgb(prs, cell))]
+    if not cells:
+        return notes
+    for sh, b in ft._iter_shapes(slide.shapes):
+        if not (getattr(sh, "has_text_frame", False) and sh.has_text_frame) or (getattr(sh, "has_table", False) and sh.has_table):
+            continue
+        if "{{" not in sh.text_frame.text or "logo:" in sh.text_frame.text or sh.shape_type == MSO_SHAPE_TYPE.GROUP:
+            continue
+        try:
+            if sh.fill.type == MSO_FILL.SOLID:
+                continue
+        except Exception:
+            continue
+        for cb, rgb in cells:
+            if _overlap(b, cb) >= 0.6 and b[2] * b[3] >= 0.5 * cb[2] * cb[3]:
+                sh.left, sh.top, sh.width, sh.height = (int(v) for v in cb)
+                sh.fill.solid()
+                sh.fill.fore_color.rgb = RGBColor.from_string(rgb)
+                notes.append(f"{sh.name!r}: filled with the colour of the table cell under it (#{rgb})")
+                break
+    return notes
+
+
 # ------------------------------------------------------------------ step 5: clean-up
 def _token_regions(slide):
     """boxes of everything that now holds a {{token}}: table cells and text boxes"""
@@ -707,6 +779,7 @@ def make_template(design: str | Path, out: str | Path | None = None, slide: int 
     n, lb = tokenize_logo(prs, slot_boxes)
     report += n + tokenize_texts(prs, lb, slot_boxes) + add_missing_text_tokens(prs, lb, slot_boxes)
     report += remove_leftover_samples(prs)
+    report += copy_cell_fill_to_shapes(prs)
     report.append(f"token text fitted to its box: {fit_tokens(prs)} placeholders")
     _collect_shape_map(prs)
     out.parent.mkdir(parents=True, exist_ok=True)
